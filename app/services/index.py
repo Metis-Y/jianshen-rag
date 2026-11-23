@@ -9,6 +9,7 @@ import logging
 import urllib.request
 
 import chromadb
+import mlflow
 from chromadb.config import Settings
 from openai import OpenAI
 
@@ -48,6 +49,7 @@ def _embed_client_get() -> OpenAI:
     return _embed_client
 
 
+@mlflow.trace(name="retrieve.embed")
 def _embed(texts: list[str]) -> list[list[float]]:
     """OpenAI 兼容 embedding 批量向量化，返回与输入等长的向量列表（保持顺序）。"""
     if not config.EMBEDDING_API_KEY:
@@ -117,6 +119,7 @@ def remove_document(doc_id: int) -> None:
     _collection.delete(where={"doc_id": int(doc_id)})
 
 
+@mlflow.trace(name="retrieve.rerank")
 def _rerank(question: str, hits: list[dict], with_scores: bool = False) -> list[dict]:
     """rerank 精排：按"问题 ↔ 文本"语义相关性打分，返回降序 hits。
 
@@ -152,6 +155,7 @@ def _rerank(question: str, hits: list[dict], with_scores: bool = False) -> list[
     return ordered
 
 
+@mlflow.trace(name="retrieve")
 def retrieve(
     owner_id: int,
     question: str,
@@ -222,6 +226,7 @@ def retrieve(
     return _diversify(hits, int(top_k))
 
 
+@mlflow.trace(name="retrieve.diversify")
 def _diversify(hits: list[dict], top_k: int) -> list[dict]:
     """按文档去重后再取 top_k：每份文档只保留最相关的一片，剩余位置用其他切片补齐。
 

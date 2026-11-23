@@ -46,6 +46,8 @@ def chat(body: ChatIn, user: User = Depends(get_current_user)):
             # 过程指标随 done 一并返回（前端忽略未知字段，向后兼容）
             if state.get("metrics"):
                 done_payload["metrics"] = state["metrics"]
+            if state.get("guard"):
+                done_payload["guard"] = state["guard"]
             yield rag.sse("done", done_payload)
 
     return StreamingResponse(stream(), media_type="text/event-stream", headers=_SSE_HEADERS)

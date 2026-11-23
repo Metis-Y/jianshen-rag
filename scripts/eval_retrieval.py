@@ -40,6 +40,8 @@ def pct(n: int, total: int) -> str:
 
 def main() -> None:
     items = load_eval_set(EVAL_PATH)
+    # 无 expect 的题是"异常/拒答"探针，不参与检索评估
+    items = [it for it in items if it.get("expectDoc") or it.get("expectDocs")]
 
     db = SessionLocal()
     try:

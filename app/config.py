@@ -27,6 +27,9 @@ CHAT_THINKING = os.getenv("CHAT_THINKING", "").strip()
 AGENT_MODE = os.getenv("AGENT_MODE", "on").strip().lower() != "off"
 # Agent 每轮/最终回答的最大输出 token 数（被截断时 finish_reason=length）
 AGENT_MAX_OUTPUT_TOKENS = int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "4096"))
+# 输出侧护盾：回答生成后追加一次关思考的 judge，判安全度与把握度（safe + confidence）
+OUTPUT_GUARD = os.getenv("OUTPUT_GUARD", "off").strip().lower() != "off"
+OUTPUT_GUARD_THRESHOLD = float(os.getenv("OUTPUT_GUARD_THRESHOLD", "0.5"))
 
 # 重排：粗召回候选后用 rerank 模型精排（key 缺省复用 SILICONFLOW_API_KEY）
 RERANK_API_KEY = os.getenv("RERANK_API_KEY", SILICONFLOW_API_KEY)

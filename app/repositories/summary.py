@@ -1,6 +1,7 @@
 """问答聚合（双块 Prompt 的【我的数据】来源）：只给真实小数字，杜绝编造。"""
 import datetime as dt
 
+import mlflow
 from sqlalchemy.orm import Session
 
 from app.repositories import records, users
@@ -12,6 +13,7 @@ def fmt_num(value: float) -> int | float:
     return int(v) if v.is_integer() else round(v, 1)
 
 
+@mlflow.trace(name="summarize")
 def summarize(db: Session, user_id: int) -> dict:
     """聚合用户真实数据：容量/体重/恢复/目标进度，返回快照字典。"""
     since30 = dt.date.today() - dt.timedelta(days=29)

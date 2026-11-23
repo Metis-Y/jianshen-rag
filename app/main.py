@@ -11,6 +11,7 @@ from sqlalchemy import update
 
 from app import resp
 from app.db import Base, Document, SessionLocal, engine
+from app.services import tracing
 from app.routers import (
     auth,
     chat,
@@ -42,6 +43,8 @@ def _sweep_deleted_in_background() -> None:
 async def lifespan(_: FastAPI):
     # 一期简化：启动时建表。多实例/迁移需求出现后再引入 Alembic
     Base.metadata.create_all(bind=engine)
+    # MLflow Tracing：绑定 mlflow.db、开 tracing、autolog 抓 LLM 调用
+    tracing.setup()
     # 启动恢复：进程中断可能残留 PROCESSING 状态的文档，统一标 FAILED 交由用户重试
     with SessionLocal() as db:
         db.execute(

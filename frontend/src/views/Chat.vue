@@ -173,6 +173,13 @@ function handleSseEvent(st, event, data) {
     if (data && data.delta) {
       st.text += data.delta
     }
+  } else if (event === 'guard') {
+    // 输出护盾：judge 确认有问题 → 立即清空已流式显示的内容，改出告警
+    if (data && data.flagged) {
+      st.text = ''
+      st.flagged = true
+      st.guardReason = data.reason || ''
+    }
   } else if (event === 'error') {
     st.error = (data && data.message) || '请求失败'
   }
@@ -192,7 +199,7 @@ async function send() {
   viewArr.push({ role: 'user', content: question })
 
   input.value = ''
-  const st = reactive({ active: true, text: '', citations: [], error: '' })
+  const st = reactive({ active: true, text: '', citations: [], error: '', guardReason: '', flagged: false })
   streams.set(key, st)
   scrollToBottom()
 
@@ -270,10 +277,12 @@ async function send() {
     const msg = {
       id: doneInfo ? doneInfo.messageId : null,
       role: 'assistant',
-      content: st.text || st.error || '（无回复内容）',
-      citations: st.citations,
+      content: st.flagged
+        ? (st.guardReason ? `该回答可能存在风险，已隐藏（${st.guardReason}）` : '该回答可能存在风险，已隐藏')
+        : (st.text || st.error || '（无回复内容）'),
+      citations: st.flagged ? [] : st.citations,
       feedback: null,
-      isError: !!st.error
+      isError: !!(st.error || st.flagged)
     }
     // 新对话落库后拿到真实会话 id：把 'new' 缓存迁移到该 id，后续回看仍可见
     let targetKey = key

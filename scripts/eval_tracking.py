@@ -17,13 +17,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXPERIMENT = "fitpal-eval"
 
 
-def init_tracking() -> None:
-    """本地 SQLite 后端 + 固定实验名；重复调用保持同一批 run 落同一实验。
+def init_tracking(experiment: str = EXPERIMENT) -> None:
+    """本地 SQLite 后端 + 实验名（默认 fitpal-eval，端到端传 fitpal-e2e 等）。
 
     注：MLflow 3.x 已把文件后端（mlruns/）标为维护模式，默认抛错，故改用 SQLite。
     """
     mlflow.set_tracking_uri("sqlite:///mlflow.db")
-    mlflow.set_experiment(EXPERIMENT)
+    mlflow.set_experiment(experiment)
 
 
 def git_commit() -> str:

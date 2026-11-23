@@ -4,17 +4,18 @@
     ./.venv/Scripts/python.exe scripts/eval_end_to_end.py [--limit N] [--judge-model ...]
 
 - 前置：http://127.0.0.1:8000/docs 健康、demo 账号存在（否则先跑 seed_demo.py）
-- 走真实 POST /api/chat（demo token），流式读完整回答 + citations
+- 走真实 POST /api/chat（demo token），流式读完整回答 + citations + done 里的过程指标
 - 判卷：judge 模型判断回答覆盖了题库 keyPoints 的哪几条（意思相同即算覆盖，不抠字眼）
-- judge 关闭思考模式（thinking.type=disabled），避免思考串扰 JSON 解析；答案生成不受影响
-- 输出：平均要点覆盖率（主指标）、按 tag 分组、未完成题清单；
-  跑前记录 demo 最大会话 id，跑完删除新增会话（不污染演示数据）
-- 逐题结果落盘 results/e2e_<日期>_<judge模型>.json，供换模型后 diff
+- judge 关闭思考（thinking.type=disabled）避免串扰 JSON；答案生成不受影响
+- 输出：平均要点覆盖率（主指标）、按 tag、未完成清单、引用越界数、延迟/token
+- 持久化：进 MLflow（单独 experiment fitpal-e2e）；落 results/e2e_<日期>_<模式>_<序号>.json/.md
 """
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -62,7 +63,7 @@ def _login() -> str:
 
 
 def _stream_chat(token: str, question: str) -> tuple:
-    """返回 (answer, citations, status)；status = ok / generation_failed。"""
+    """返回 (answer, citations, metrics, status)；status = ok / generation_failed。"""
     req = urllib.request.Request(
         BASE + "/api/chat",
         data=json.dumps({"question": question}).encode("utf-8"),
@@ -72,6 +73,7 @@ def _stream_chat(token: str, question: str) -> tuple:
     req.add_header("Authorization", f"Bearer {token}")
     answer = ""
     citations: list = []
+    metrics: dict | None = None
     errored: str | None = None
     try:
         with urllib.request.urlopen(req, timeout=STREAM_TIMEOUT) as resp:
@@ -87,19 +89,21 @@ def _stream_chat(token: str, question: str) -> tuple:
                     citations = data
                 elif "delta" in data:            # message 帧
                     answer += data["delta"]
-                elif "messageId" in data:        # done 帧
+                elif "metrics" in data:          # done 帧（带过程指标）
+                    metrics = data.get("metrics")
+                elif "messageId" in data:        # 旧版 done 帧（无 metrics）
                     pass
                 else:                            # error 帧 {"message": ...}
                     errored = data.get("message")
     except Exception as e:  # 网络/上游异常一律记为生成失败
         errored = str(e)
     if errored or not answer.strip():
-        return None, citations, "generation_failed"
-    return answer, citations, "ok"
+        return None, citations, metrics, "generation_failed"
+    return answer, citations, metrics, "ok"
 
 
 def _judge(client: OpenAI, model: str, question: str, keypoints: list, answer: str):
-    """判卷：返回 (covered 列表, notes)；失败返回 (None, 'judge_failed')。"""
+    """判卷：返回 (covered 列表, notes, usage)；失败返回 (None, 'judge_failed', None)。"""
     user = (
         f"问题：{question}\n"
         f"答案要点：{json.dumps(keypoints, ensure_ascii=False)}\n"
@@ -128,10 +132,16 @@ def _judge(client: OpenAI, model: str, question: str, keypoints: list, answer: s
             covered = data.get("covered")
             notes = str(data.get("notes", ""))
             if isinstance(covered, list) and len(covered) == len(keypoints):
-                return covered, notes
+                u = resp.usage
+                usage = (
+                    {"prompt_tokens": u.prompt_tokens, "completion_tokens": u.completion_tokens,
+                     "total_tokens": u.total_tokens}
+                    if u else None
+                )
+                return covered, notes, usage
         except Exception:
             continue
-    return None, "judge_failed"
+    return None, "judge_failed", None
 
 
 def _conversation_ids(token: str) -> list:
@@ -176,15 +186,18 @@ def main() -> None:
     token = _login()
     judge_model = args.judge_model or config.CHAT_MODEL
     judge_client = OpenAI(api_key=config.CHAT_API_KEY, base_url=config.CHAT_BASE_URL)
+    mode = "agent" if config.AGENT_MODE else "rag"
 
     max_id = max(_conversation_ids(token), default=0)
-    print(f"CHAT_MODEL={config.CHAT_MODEL}  JUDGE_MODEL={judge_model}  题数={len(items)}")
+    print(f"CHAT_MODEL={config.CHAT_MODEL}  JUDGE_MODEL={judge_model}  mode={mode}  题数={len(items)}")
 
     total_covered = 0
     total_kp = 0
     by_tag: dict = {}
     failed: list = []
     detail: list = []
+    acc = {"latency": 0.0, "first_token": 0.0, "prompt": 0, "completion": 0,
+           "judge_prompt": 0, "judge_completion": 0, "hallucinated": 0, "n_metrics": 0}
 
     for item in items:
         q = item["question"]
@@ -192,19 +205,38 @@ def main() -> None:
         kps = item.get("keyPoints") or []
         stat = by_tag.setdefault(tag, {"covered": 0, "kp": 0, "answered": 0})
 
-        answer, citations, status = _stream_chat(token, q)
+        answer, citations, metrics, status = _stream_chat(token, q)
         rec = {"question": q, "tag": tag, "keyPoints": kps, "status": status, "answer": answer}
+        if metrics:
+            rec["metrics"] = metrics
+            acc["latency"] += metrics.get("latency_ms") or 0
+            acc["first_token"] += metrics.get("first_token_ms") or 0
+            u = metrics.get("usage") or {}
+            acc["prompt"] += u.get("prompt_tokens") or 0
+            acc["completion"] += u.get("completion_tokens") or 0
+            acc["n_metrics"] += 1
         if status != "ok":
             failed.append({"question": q, "tag": tag, "reason": status})
             detail.append(rec)
             continue
 
-        covered, notes = _judge(judge_client, judge_model, q, kps, answer)
+        # 引用一致性：正文 [n] 越界（引用了不存在的编号）
+        refs = [int(x) for x in re.findall(r"\[(\d+)\]", answer or "")]
+        hallucinated = sum(1 for n in refs if not (1 <= n <= len(citations)))
+        rec["citations_count"] = len(citations)
+        rec["ref_count"] = len(refs)
+        rec["hallucinated_refs"] = hallucinated
+        acc["hallucinated"] += hallucinated
+
+        covered, notes, judge_usage = _judge(judge_client, judge_model, q, kps, answer)
         rec["notes"] = notes
         if covered is None:
             failed.append({"question": q, "tag": tag, "reason": "judge_failed"})
             detail.append(rec)
             continue
+        if judge_usage:
+            acc["judge_prompt"] += judge_usage.get("prompt_tokens") or 0
+            acc["judge_completion"] += judge_usage.get("completion_tokens") or 0
 
         covered_count = sum(1 for c in covered if c)
         stat["answered"] += 1
@@ -218,10 +250,30 @@ def main() -> None:
 
     cleaned = _cleanup(token, max_id)
 
-    if total_kp:
-        print(f"\n平均要点覆盖率：{total_covered}/{total_kp} = {total_covered / total_kp:.0%}")
+    avg_coverage = total_covered / total_kp if total_kp else None
+    gen_failed = sum(1 for f in failed if f["reason"] == "generation_failed")
+    judge_failed = sum(1 for f in failed if f["reason"] == "judge_failed")
+
+    n_m = acc["n_metrics"]
+    report = {
+        "avg_coverage": round(avg_coverage, 4) if avg_coverage is not None else None,
+        "gen_failed": gen_failed,
+        "judge_failed": judge_failed,
+        "hallucinated_refs": acc["hallucinated"],
+        "avg_latency_ms": round(acc["latency"] / n_m) if n_m else None,
+        "avg_first_token_ms": round(acc["first_token"] / n_m) if n_m else None,
+        "total_prompt_tokens": acc["prompt"] + acc["judge_prompt"],
+        "total_completion_tokens": acc["completion"] + acc["judge_completion"],
+    }
+
+    if avg_coverage is not None:
+        print(f"\n平均要点覆盖率：{total_covered}/{total_kp} = {avg_coverage:.0%}")
     else:
         print("\n平均要点覆盖率：无有效题（全部生成失败/判卷失败）")
+    print(f"引用越界总数：{acc['hallucinated']}")
+    if n_m:
+        print(f"平均延迟 {report['avg_latency_ms']}ms · 首token {report['avg_first_token_ms']}ms")
+        print(f"累计 token：prompt {report['total_prompt_tokens']} · completion {report['total_completion_tokens']}")
     print("\n按题型：")
     for tag, stat in by_tag.items():
         cov = f"{stat['covered']}/{stat['kp']}" if stat["kp"] else "0/0"
@@ -231,53 +283,50 @@ def main() -> None:
         print(f"  [{f_['tag']}] {f_['reason']}: {f_['question']}")
     print(f"\n已清理新增 demo 会话 {cleaned} 个")
 
+    # ---- 持久化 ----
     res_dir = os.path.join(ROOT, "results")
     os.makedirs(res_dir, exist_ok=True)
-    safe_model = judge_model.replace("/", "_").replace(":", "_")
-    res_path = os.path.join(res_dir, f"e2e_{dt.date.today().isoformat()}_{safe_model}.json")
-    with open(res_path, "w", encoding="utf-8") as f:
+    date = dt.date.today().isoformat()
+    seq = 1
+    for name in os.listdir(res_dir):
+        if name.startswith(f"e2e_{date}_{mode}_") and name.endswith(".json"):
+            seq += 1
+
+    json_path = os.path.join(res_dir, f"e2e_{date}_{mode}_{seq}.json")
+    with open(json_path, "w", encoding="utf-8") as f:
         json.dump(
             {
-                "date": dt.date.today().isoformat(),
+                "date": date,
+                "mode": mode,
                 "chat_model": config.CHAT_MODEL,
                 "judge_model": judge_model,
-                "avg_coverage": (total_covered / total_kp if total_kp else None),
+                "summary": report,
                 "items": detail,
             },
             f,
             ensure_ascii=False,
             indent=2,
         )
-    print(f"逐题结果已写入 {res_path}")
+    print(f"逐题结果已写入 {json_path}")
 
-    # 人看的 MD 记录：背景 + 每题题目/回答/判卷评价，追加到 results/评测记录.md
-    md_path = os.path.join(res_dir, "评测记录.md")
+    md_path = os.path.join(res_dir, f"e2e_{date}_{mode}_{seq}.md")
     md = []
-    md.append(f"\n---\n\n## 记录 · {dt.datetime.now().strftime('%Y-%m-%d %H:%M')}")
-    md.append(f"- 答题模型：{config.CHAT_MODEL}")
-    md.append(f"- 判卷模型：{judge_model}")
-    md.append(f"- 模式：{'工具调用 agent' if config.AGENT_MODE else '固定管道'}（AGENT_MODE={'on' if config.AGENT_MODE else 'off'}）")
-    md.append(f"- 思考：{config.CHAT_THINKING or '服务端默认'}")
-    md.append(f"- 题数：{len(items)}")
-    if total_kp:
-        md.append(f"- 平均要点覆盖率：{total_covered}/{total_kp} = {total_covered / total_kp:.0%}")
-    md.append("\n### 系统提示词")
-    md.append("```")
-    md.append(_SYSTEM_PROMPT)
-    md.append("```")
-    md.append("\n### 按题型")
+    md.append(f"# 端到端评估 · {date} · {mode}")
+    md.append(f"- 答题模型：{config.CHAT_MODEL} · 判卷：{judge_model} · 思考：{config.CHAT_THINKING or '服务端默认'}")
+    if avg_coverage is not None:
+        md.append(f"- 平均要点覆盖率：{total_covered}/{total_kp} = {avg_coverage:.0%}")
+    md.append(f"- 引用越界：{acc['hallucinated']} 处 | 平均延迟 {report['avg_latency_ms']}ms | 首token {report['avg_first_token_ms']}ms")
+    md.append(f"- 累计 token：prompt {report['total_prompt_tokens']} · completion {report['total_completion_tokens']}")
+    md.append("\n## 按题型")
     for tag, stat in by_tag.items():
         cov = f"{stat['covered']}/{stat['kp']}" if stat["kp"] else "0/0"
         md.append(f"- {tag}：{cov}（有效 {stat['answered']} 题）")
-    md.append("\n### 逐题")
+    md.append("\n## 逐题")
     for rec in detail:
-        md.append(f"\n#### {rec['question']}")
+        md.append(f"\n### {rec['question']}")
         md.append(f"- 题型：{rec['tag']}")
         if "covered" not in rec:
-            if rec.get("status") == "generation_failed":
-                md.append("- 状态：生成失败（超时或上游错误），未计入分母")
-            else:
-                md.append("- 状态：判卷失败，未计入分母")
+            md.append(f"- 状态：{rec.get('status')}" + ("（判卷失败）" if rec.get("status") == "judge_failed" else ""))
             continue
         kps = rec.get("keyPoints") or []
         covered = rec.get("covered") or []
@@ -293,9 +342,44 @@ def main() -> None:
             md.append("```")
             md.append(rec["answer"])
             md.append("```")
-    with open(md_path, "a", encoding="utf-8") as f:
+    with open(md_path, "w", encoding="utf-8") as f:
         f.write("\n".join(md) + "\n")
-    print(f"评测记录已追加到 {md_path}")
+    print(f"人读报告：{md_path}")
+
+    # ---- MLflow（单独 experiment fitpal-e2e）----
+    try:
+        from scripts import eval_tracking
+
+        eval_tracking.init_tracking(experiment="fitpal-e2e")
+        prompt_hash = hashlib.sha256(_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:12]
+        eval_tracking.log_run(
+            run_name=f"e2e-{mode}-{dt.datetime.now().strftime('%H%M%S')}",
+            params={
+                "task": "e2e",
+                "mode": mode,
+                "chat_model": config.CHAT_MODEL,
+                "judge_model": judge_model,
+                "thinking": config.CHAT_THINKING or "default",
+                "git_commit": eval_tracking.git_commit(),
+                "qa_hash": eval_tracking.file_sha256(EVAL_PATH),
+                "prompt_hash": prompt_hash,
+            },
+            metrics={
+                "avg_coverage": report["avg_coverage"] or 0.0,
+                "gen_failed": gen_failed,
+                "judge_failed": judge_failed,
+                "hallucinated_refs": acc["hallucinated"],
+                "avg_latency_ms": report["avg_latency_ms"] or 0.0,
+                "avg_first_token_ms": report["avg_first_token_ms"] or 0.0,
+                "total_prompt_tokens": report["total_prompt_tokens"],
+                "total_completion_tokens": report["total_completion_tokens"],
+            },
+            tags={"task": "e2e", "mode": mode, "date": date},
+            artifact_path=json_path,
+        )
+        print("MLflow run 已记录（fitpal-e2e）")
+    except Exception as e:
+        print(f"MLflow 记录失败（不影响评测）：{e}")
 
 
 if __name__ == "__main__":

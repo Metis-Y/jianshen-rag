@@ -24,8 +24,9 @@
 - **问答**：SSE 流式输出，附引用出处卡片；只回答健身相关问题，超出范围直接拒绝；数据类回答
   只引用真实记录、不编造；支持限定文档范围提问、历史会话回看、反馈可修改可取消。
 - **统计**：资料数、训练天数、问答次数、好评率、最近体重、本周容量。
-- **评估体系**：检索评估（100 题）与端到端评估（LLM 判卷要点覆盖率）各一条命令复现，见
+- **评估体系**：检索评估（100 题）+ 端到端评估（LLM 判卷要点覆盖率）各一条命令复现、跑分入 MLflow（`mlflow ui` 做历史对比），见
   [docs/评估手册.md](docs/评估手册.md)。
+- **可观测 / 可追踪**：问答链路接 MLflow Tracing（检索 / 聚合 / 生成逐段 span），`mlflow ui` 的 Traces 页回放每次请求的耗时与 token。
 - **演示数据**：`scripts/seed_demo.py` 生成 demo 账号、示例语料与公共知识库。
 
 ## 技术栈
@@ -96,6 +97,8 @@ python scripts/seed_demo.py
 | CHAT_BASE_URL / CHAT_MODEL | https://api.siliconflow.cn/v1 / deepseek-ai/DeepSeek-V3 | 对话模型及服务地址，可替换 |
 | CHAT_THINKING | 空（不传该参数） | 思考开关，供推理系模型使用（如 MiMo 的 enabled / disabled），留空走服务端默认 |
 | AGENT_MODE | on | 问答模式：on = 工具调用（模型自选工具），off = 固定管道 |
+| OUTPUT_GUARD | off | 输出侧护盾：回答后追加一次关思考 judge 判安全度（safe + confidence），off 关闭 |
+| OUTPUT_GUARD_THRESHOLD | 0.5 | 护盾 judge 把握度阈值；safe=false 或 confidence 低于它即 flagged |
 | JWT_SECRET / JWT_TTL_HOURS | dev-secret-change-me / 72 | JWT 密钥与有效期，生产务必更换 |
 | CHUNK_SIZE / CHUNK_OVERLAP / TOPK | 500 / 80 / 5 | 文档切分与检索参数 |
 | RERANK_BASE_URL / RERANK_MODEL | https://api.siliconflow.cn/v1 / BAAI/bge-reranker-v2-m3 | 检索精排模型；key 缺省复用 SILICONFLOW_API_KEY，设为空退回纯向量粗排 |

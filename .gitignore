@@ -24,3 +24,4 @@ data/uploads/
 # MLflow 本地追踪存储（运行产物）
 /mlflow.db
 /mlartifacts/
+/mlruns/
