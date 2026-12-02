@@ -36,6 +36,7 @@ _SYSTEM_PROMPT = (
     "1. 知识类问题：只依据【资料】回答，禁止编造资料里没有的信息，引用处句末标注编号 [n]。\n"
     "2. 自身状态类问题（训练/体重/睡眠/恢复/饮食）：只依据【我的数据】的真实数字，禁止编造；\n"
     "   没有相关记录就明确回答“记录不足，无法判断”。\n"
+    "   对比训练周次时说明日期范围和记录覆盖情况；判断单个动作的进步需要可比的同动作记录。\n"
     "3. 按来源取舍，不要误报“没有”：\n"
     "   - 有【资料】但无【我的数据】→ 依据资料回答，不要说“知识库中没有相关内容”；\n"
     "   - 有【我的数据】但无【资料】→ 用真实数字回答，并说明“知识库文档中没有对应内容”。\n"
@@ -106,15 +107,40 @@ def _materials_block(chunks: list[dict]) -> str:
     return "\n\n".join(parts)
 
 
+def _signed(value: int | float) -> str:
+    return f"+{value}" if value > 0 else str(value)
+
+
+def _volume_text(volume: int | float | None) -> str:
+    return f"{volume}kg" if volume is not None else "暂无可统计重量"
+
+
+def _training_lines(training: dict) -> list[str]:
+    lines = []
+    for label, key in (("近7天", "recent7"), ("前7天", "previous7"), ("近30天", "recent30")):
+        period = training[key]
+        lines.append(
+            f"{label}（{period['startDate']} 至 {period['endDate']}）：记录 {period['sessions']} 次训练，"
+            f"其中 {period['sessionsWithVolume']} 次可统计负重，负重总量 {_volume_text(period['volume'])}"
+        )
+    comparison = f"近7天较前7天记录次数变化 {_signed(training['sessionsDelta'])} 次"
+    if training["volumeDelta"] is not None:
+        comparison += f"，已记录负重总量变化 {_signed(training['volumeDelta'])}kg"
+    return [*lines, comparison]
+
+
 def _my_data_block(snap: dict) -> str:
-    """【我的数据】块：仅有数据的行才出现（容量/体重/恢复/目标进度/忌口）。"""
+    """【我的数据】块：仅有数据的行才出现（训练量/体重/恢复/目标进度/忌口）。"""
     lines: list[str] = []
-    # 仅当有历史训练时才输出 30 天容量；完全没有训练记录时整行省略
+    progress = snap["progress"]
     if snap["has_any_workout"]:
-        lines.append(f"近30天训练总容量：{fmt_num(snap['volume30'])}kg")
-    # 近 3 次训练已按时间升序拼成“日期：容量”，模型可直接比较趋势
+        lines.extend(_training_lines(progress["training"]))
     if snap.get("recent_sessions"):
-        lines.append("近3次训练（日期：容量）：" + "、".join(snap["recent_sessions"]))
+        sessions = [
+            f"{row['date']}：{_volume_text(row['volume'])}"
+            for row in snap["recent_sessions"]
+        ]
+        lines.append("近3次训练（日期：负重总量）：" + "、".join(sessions))
     # 力量目标进度：value 是目标重量、mx 是历史最好成绩，按两者是否存在分三种展示
     for g in snap.get("goal_progress", []):
         name, value, mx = g["name"], g["value"], g["max"]
@@ -130,16 +156,25 @@ def _my_data_block(snap: dict) -> str:
             )
         else:
             lines.append(f"{name}目标：{fmt_num(value)}kg（暂无相关动作记录）")
-    # 体重行：最新体重 + 近 30 天首尾差值（窗口内不足两条时差值为 None 或 0）
-    if snap["latest_weight"] is not None:
-        delta = snap["weight_delta"]
-        delta_txt = ("+" if delta > 0 else "") + str(delta)
-        lines.append(f"最新体重：{snap['latest_weight']}kg（近30天变化 {delta_txt}kg）")
-    # 近 7 天平均睡眠；无睡眠记录时整行省略
-    if snap.get("avg_sleep") is not None:
-        lines.append(f"近7天平均睡眠：{snap['avg_sleep']}小时")
-    if snap.get("latest_soreness") is not None:
-        lines.append(f"最近记录酸痛度：{snap['latest_soreness']}/5")
+    weight = progress["weight"]
+    latest_weight = weight["latest"]
+    if latest_weight is not None:
+        lines.append(f"最新体重：{latest_weight['value']}kg（{latest_weight['date']}）")
+        trend = f"近30天有 {weight['recordedDays']} 天称重记录"
+        if weight["delta"] is None:
+            trend += "，称重样本不足"
+        else:
+            trend += f"，{weight['firstDate']} 至 {weight['lastDate']} 首末差 {_signed(weight['delta'])}kg"
+        lines.append(trend)
+    sleep = progress["recovery"]["sleep"]
+    if sleep["recordedDays"]:
+        lines.append(
+            f"近7天平均睡眠：{sleep['averageHours']}小时"
+            f"（按有记录的 {sleep['recordedDays']} 天，最近记录 {sleep['latestDate']}）"
+        )
+    soreness = progress["recovery"]["soreness"]
+    if soreness is not None:
+        lines.append(f"最近记录酸痛度：{soreness['value']}/5（{soreness['date']}）")
     # 近 7 天饮食记录（日期：餐次：内容），供"最近吃了什么"类问题取真实内容
     if snap.get("recent_diets"):
         lines.append("近7天饮食：" + "、".join(snap["recent_diets"]))
@@ -147,10 +182,10 @@ def _my_data_block(snap: dict) -> str:
     if snap["goal"]:
         lines.append(f"目标：{snap['goal']}")
     # 体重目标进度：用 abs 取绝对差，增重与减重都只报“相差多少”
-    if snap.get("target_weight") is not None and snap["latest_weight"] is not None:
-        diff = abs(round(snap["latest_weight"] - snap["target_weight"], 1))
+    if snap.get("target_weight") is not None and latest_weight is not None:
+        diff = abs(round(latest_weight["value"] - snap["target_weight"], 1))
         lines.append(
-            f"体重进度：当前 {fmt_num(snap['latest_weight'])}kg / 目标 {fmt_num(snap['target_weight'])}kg"
+            f"体重进度：按最近称重 {fmt_num(latest_weight['value'])}kg / 目标 {fmt_num(snap['target_weight'])}kg"
             f"（相差 {fmt_num(diff)}kg）"
         )
     # 忌口列表：系统提示词要求模型给出饮食建议时必须避开
@@ -238,7 +273,7 @@ def answer_stream(
             return
 
         # 2) 用户数据快照（每次提问都带，模型自行决定用不用；口径见 repositories/summary）
-        # 聚合真实数据快照（容量/体重/睡眠/酸痛/目标/忌口），统计口径见 repositories/summary
+        # 聚合真实数据快照（训练量/体重/睡眠/酸痛/目标/忌口），统计口径见 repositories/summary
         snap = summarize(db, user.id)
 
         # 信息门控：既无资料命中、也无任何记录时才不调模型；其余一律调模型，

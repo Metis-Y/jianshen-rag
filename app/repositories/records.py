@@ -1,4 +1,4 @@
-"""训练/体征/饮食记录数据访问 + 容量口径。"""
+"""训练/体征/饮食记录数据访问 + 训练量口径。"""
 from datetime import date
 
 from sqlalchemy import select
@@ -8,13 +8,18 @@ from app.db import BodyMetric, DietLog, WorkoutLog
 
 
 def exercise_volume(exercises: list) -> float:
-    """容量 = Σ weight×sets×reps；三项缺一（快速模式）的动作不参与统计。"""
-    total = 0.0
+    """兼容记录接口的数值返回，快速记录的训练量为 0。"""
+    return recorded_volume(exercises) or 0.0
+
+
+def recorded_volume(exercises: list) -> float | None:
+    """负重总量 = Σ weight×sets×reps；没有完整的动作数据时返回 None。"""
+    total = None
     for item in exercises or []:
         weight, sets, reps = item.get("weight"), item.get("sets"), item.get("reps")
         if weight is None or sets is None or reps is None:
             continue
-        total += float(weight) * int(sets) * int(reps)
+        total = (total or 0.0) + float(weight) * int(sets) * int(reps)
     return total
 
 
@@ -47,37 +52,18 @@ def workout_rows(
     return db.scalars(stmt.order_by(WorkoutLog.date.desc(), WorkoutLog.id.desc())).all()
 
 
-def get_workout(db: Session, workout_id: int) -> WorkoutLog | None:
-    return db.get(WorkoutLog, workout_id)
-
-
-def any_workout(db: Session, user_id: int) -> bool:
-    return (
-        db.scalar(select(WorkoutLog.id).where(WorkoutLog.user_id == user_id).limit(1))
-        is not None
-    )
-
-
-def recent_workouts(db: Session, user_id: int, limit: int = 3) -> list[WorkoutLog]:
-    return db.scalars(
-        select(WorkoutLog)
-        .where(WorkoutLog.user_id == user_id)
-        .order_by(WorkoutLog.date.desc(), WorkoutLog.id.desc())
-        .limit(limit)
-    ).all()
-
-
-def all_workouts(db: Session, user_id: int) -> list[WorkoutLog]:
-    return db.scalars(select(WorkoutLog).where(WorkoutLog.user_id == user_id)).all()
-
-
 def metric_rows(
-    db: Session, user_id: int, start: date | None = None, end: date | None = None
+    db: Session,
+    user_id: int,
+    start: date | None = None,
+    end: date | None = None,
+    *,
+    weight_only: bool = True,
 ) -> list[BodyMetric]:
-    """有体重的体征序列（升序，供趋势计算）。"""
-    stmt = select(BodyMetric).where(
-        BodyMetric.user_id == user_id, BodyMetric.weight.is_not(None)
-    )
+    """按日期和记录 ID 升序读取，可选只返回含体重的记录。"""
+    stmt = select(BodyMetric).where(BodyMetric.user_id == user_id)
+    if weight_only:
+        stmt = stmt.where(BodyMetric.weight.is_not(None))
     if start is not None:
         stmt = stmt.where(BodyMetric.date >= start)
     if end is not None:
@@ -85,35 +71,33 @@ def metric_rows(
     return db.scalars(stmt.order_by(BodyMetric.date.asc(), BodyMetric.id.asc())).all()
 
 
+def weight_change(rows: list[BodyMetric]) -> float | None:
+    """按已排序的记录计算区间首末称重差。"""
+    weights = [row.weight for row in rows if row.weight is not None]
+    return round(weights[-1] - weights[0], 1) if len(weights) >= 2 else None
+
+
 def any_metric(db: Session, user_id: int) -> bool:
-    return (
-        db.scalar(
-            select(BodyMetric.id)
-            .where(BodyMetric.user_id == user_id, BodyMetric.weight.is_not(None))
-            .limit(1)
-        )
-        is not None
-    )
+    return db.scalar(select(BodyMetric.id).where(BodyMetric.user_id == user_id).limit(1)) is not None
 
 
 def any_diet(db: Session, user_id: int) -> bool:
     return db.scalar(select(DietLog.id).where(DietLog.user_id == user_id).limit(1)) is not None
 
 
-def sleep_rows_since(db: Session, user_id: int, since: date) -> list[BodyMetric]:
-    return db.scalars(
-        select(BodyMetric).where(
-            BodyMetric.user_id == user_id,
-            BodyMetric.sleep_hours.is_not(None),
-            BodyMetric.date >= since,
-        )
-    ).all()
-
-
-def latest_soreness_metric(db: Session, user_id: int) -> BodyMetric | None:
+def latest_weight_metric(db: Session, user_id: int, end: date) -> BodyMetric | None:
     return db.scalar(
         select(BodyMetric)
-        .where(BodyMetric.user_id == user_id, BodyMetric.soreness.is_not(None))
+        .where(BodyMetric.user_id == user_id, BodyMetric.weight.is_not(None), BodyMetric.date <= end)
+        .order_by(BodyMetric.date.desc(), BodyMetric.id.desc())
+        .limit(1)
+    )
+
+
+def latest_soreness_metric(db: Session, user_id: int, end: date) -> BodyMetric | None:
+    return db.scalar(
+        select(BodyMetric)
+        .where(BodyMetric.user_id == user_id, BodyMetric.soreness.is_not(None), BodyMetric.date <= end)
         .order_by(BodyMetric.date.desc(), BodyMetric.id.desc())
         .limit(1)
     )
@@ -128,7 +112,3 @@ def diet_rows(
     if end is not None:
         stmt = stmt.where(DietLog.date <= end)
     return db.scalars(stmt.order_by(DietLog.date.desc(), DietLog.id.desc())).all()
-
-
-def get_diet(db: Session, diet_id: int) -> DietLog | None:
-    return db.get(DietLog, diet_id)

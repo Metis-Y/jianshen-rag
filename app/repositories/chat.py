@@ -1,11 +1,11 @@
 """会话/消息/反馈与统计查询。"""
-from datetime import date, timedelta
+from datetime import date
 
 from sqlalchemy import distinct, func, select
 from sqlalchemy.orm import Session
 
-from app.db import BodyMetric, Conversation, Document, Feedback, Message, WorkoutLog
-from app.repositories.records import exercise_volume
+from app.db import Conversation, Document, Feedback, Message, WorkoutLog
+from app.repositories.summary import progress_summary
 
 
 def conversations_page(db: Session, user_id: int, page: int, size: int) -> tuple[int, list]:
@@ -63,15 +63,8 @@ def get_feedback(db: Session, user_id: int, message_id: int) -> Feedback | None:
     )
 
 
-def _fmt_volume(value: float | int) -> int | float:
-    """整数容量输出 int，非整数保留 float（对齐 /workouts 输出风格）。"""
-    if isinstance(value, int):
-        return value
-    return int(value) if value.is_integer() else value
-
-
 def stats(db: Session, user_id: int) -> dict:
-    """首页统计六项，全部按用户过滤。"""
+    """首页统计及复盘数据，全部按用户过滤。"""
     doc_count = (
         db.scalar(
             select(func.count()).select_from(Document).where(Document.user_id == user_id)
@@ -107,25 +100,15 @@ def stats(db: Session, user_id: int) -> dict:
     )
     positive_rate = round(fb_positive / fb_total, 2) if fb_total else None
 
-    latest = db.scalar(
-        select(BodyMetric)
-        .where(BodyMetric.user_id == user_id, BodyMetric.weight.is_not(None))
-        .order_by(BodyMetric.date.desc(), BodyMetric.id.desc())
-        .limit(1)
-    )
-    week_since = date.today() - timedelta(days=6)
-    week_rows = db.scalars(
-        select(WorkoutLog).where(
-            WorkoutLog.user_id == user_id, WorkoutLog.date >= week_since
-        )
-    ).all()
-    week_volume = _fmt_volume(sum(exercise_volume(w.exercises) for w in week_rows))
+    progress = progress_summary(db, user_id, date.today())
+    latest = progress["weight"]["latest"]
 
     return {
         "docCount": doc_count,
         "logDays": log_days,
         "qaCount": qa_count,
         "positiveRate": positive_rate,
-        "latestWeight": latest.weight if latest else None,
-        "weekVolume": week_volume,
+        "latestWeight": latest["value"] if latest else None,
+        "weekVolume": progress["training"]["recent7"]["volume"] or 0,
+        "progress": progress,
     }

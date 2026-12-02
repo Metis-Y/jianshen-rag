@@ -3,6 +3,7 @@ import { ref, computed, reactive, onMounted, nextTick, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../api.js'
+import DietNutritionDialog from '../components/DietNutritionDialog.vue'
 
 const router = useRouter()
 
@@ -29,6 +30,8 @@ const scopeOptions = ref([])      // READY 文档选项
 const docsTotal = ref(0)          // 用户全部文档数（含非 READY），用于空态引导
 
 const chatBody = ref(null)
+const dietDialog = ref(false)
+const selectedDietMessage = ref(null)
 
 const noDocs = computed(() => docsTotal.value === 0)
 const viewMsgs = computed(() => {
@@ -169,6 +172,8 @@ function parseBlock(block) {
 function handleSseEvent(st, event, data) {
   if (event === 'citations') {
     st.citations = Array.isArray(data) ? data : []
+  } else if (event === 'diet_preview' && data?.requestId) {
+    st.dietPreview = data
   } else if (event === 'message') {
     if (data && data.delta) {
       st.text += data.delta
@@ -281,6 +286,7 @@ async function send() {
         ? (st.guardReason ? `该回答可能存在风险，已隐藏（${st.guardReason}）` : '该回答可能存在风险，已隐藏')
         : (st.text || st.error || '（无回复内容）'),
       citations: st.flagged ? [] : st.citations,
+      dietPreview: st.flagged ? null : st.dietPreview,
       feedback: null,
       isError: !!(st.error || st.flagged)
     }
@@ -300,6 +306,18 @@ async function send() {
     streams.delete(key)
     await loadConversations()
     scrollToBottom()
+  }
+}
+
+function reviewDiet(message) {
+  selectedDietMessage.value = message
+  dietDialog.value = true
+}
+
+function dietSaved() {
+  if (selectedDietMessage.value) {
+    selectedDietMessage.value.dietPreview = null
+    selectedDietMessage.value.content = '饮食已保存，可以在记录页查看。'
   }
 }
 
@@ -398,6 +416,9 @@ onMounted(async () => {
             <div class="bubble" :class="{ 'error-bubble': msg.isError }">
               <div v-if="msg.role === 'user'" class="bubble-text">{{ msg.content }}</div>
               <div v-else class="bubble-text bubble-pre">{{ trimLead(msg.content) }}</div>
+              <el-button v-if="msg.dietPreview" type="primary" plain size="small" @click="reviewDiet(msg)">
+                查看并确认营养记录
+              </el-button>
               <div v-if="msg.role === 'assistant' && msg.citations && msg.citations.length" class="citations">
                 <span class="cite-label">引用来源</span>
                 <el-tag
@@ -500,6 +521,7 @@ onMounted(async () => {
         </div>
       </main>
     </div>
+    <DietNutritionDialog v-model="dietDialog" :draft="selectedDietMessage?.dietPreview" @saved="dietSaved" />
   </div>
 </template>
 

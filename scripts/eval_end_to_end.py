@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -36,7 +37,8 @@ DEMO_PASS = os.getenv("EVAL_DEMO_PASS", "demo1234")
 STREAM_TIMEOUT = 300
 
 _JUDGE_SYSTEM = (
-    "你是评估裁判。判断助手回答是否覆盖了每一条要点，意思相同即算覆盖，不抠字眼。"
+    "你是评估裁判。判断助手回答是否覆盖了每一条要点（意思相同即算覆盖，不抠字眼）。"
+    "必须逐条判断：covered 数组的第 i 个布尔对应第 i 条要点，数组长度必须与要点条数完全一致。"
     '只输出 JSON：{"covered":[true,false,...],"notes":"一句话"}，不要输出任何其他内容。'
 )
 
@@ -103,13 +105,18 @@ def _stream_chat(token: str, question: str) -> tuple:
 
 
 def _judge(client: OpenAI, model: str, question: str, keypoints: list, answer: str):
-    """判卷：返回 (covered 列表, notes, usage)；失败返回 (None, 'judge_failed', None)。"""
+    """判卷：返回 (covered 列表, notes, usage)；失败返回 (None, 'judge_failed', None)。
+
+    要点逐条编号喂给 judge，并要求 covered 长度严格等于要点条数；长度/格式不符时带更正消息重试。
+    """
+    kps = "\n".join(f"{i + 1}. {k}" for i, k in enumerate(keypoints))
     user = (
         f"问题：{question}\n"
-        f"答案要点：{json.dumps(keypoints, ensure_ascii=False)}\n"
-        f"助手回答：\n{answer}"
+        f"答案要点（共 {len(keypoints)} 条）：\n{kps}\n"
+        f"助手回答：\n{answer}\n\n"
+        f"请判断回答是否覆盖每条要点（第 i 个布尔对应第 i 条），只输出 JSON。"
     )
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             kwargs = {
                 "model": model,
@@ -117,10 +124,10 @@ def _judge(client: OpenAI, model: str, question: str, keypoints: list, answer: s
                     {"role": "system", "content": _JUDGE_SYSTEM},
                     {"role": "user", "content": user},
                 ],
+                "temperature": 0,
+                "max_tokens": 512,
+                "extra_body": {"thinking": {"type": "disabled"}},
             }
-            # 第一次强关思考；若模型不认该参数而报错，第二次退回不带 extra_body
-            if attempt == 0:
-                kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
             resp = client.chat.completions.create(**kwargs)
             content = (resp.choices[0].message.content or "").strip()
             if content.startswith("```"):
@@ -131,7 +138,7 @@ def _judge(client: OpenAI, model: str, question: str, keypoints: list, answer: s
             data = json.loads(content)
             covered = data.get("covered")
             notes = str(data.get("notes", ""))
-            if isinstance(covered, list) and len(covered) == len(keypoints):
+            if isinstance(covered, list) and len(covered) == len(keypoints) and all(isinstance(x, bool) for x in covered):
                 u = resp.usage
                 usage = (
                     {"prompt_tokens": u.prompt_tokens, "completion_tokens": u.completion_tokens,
@@ -139,8 +146,9 @@ def _judge(client: OpenAI, model: str, question: str, keypoints: list, answer: s
                     if u else None
                 )
                 return covered, notes, usage
+            user += f"\n（更正：要点共 {len(keypoints)} 条，covered 必须是 {len(keypoints)} 个 true/false）"
         except Exception:
-            continue
+            user += f"\n（更正：只输出合法 JSON，covered 恰好 {len(keypoints)} 个 true/false）"
     return None, "judge_failed", None
 
 
@@ -172,6 +180,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=0, help="只跑前 N 题（0=全部）")
     parser.add_argument("--judge-model", default=None, help="判卷模型（默认=CHAT_MODEL）")
+    parser.add_argument("--interval", type=float, default=0.0, help="每题间隔秒数（防 API 限流）")
     args = parser.parse_args()
 
     try:
@@ -200,6 +209,8 @@ def main() -> None:
            "judge_prompt": 0, "judge_completion": 0, "hallucinated": 0, "n_metrics": 0}
 
     for item in items:
+        if args.interval:
+            time.sleep(args.interval)
         q = item["question"]
         tag = item.get("tag", "未分类")
         kps = item.get("keyPoints") or []
@@ -312,7 +323,7 @@ def main() -> None:
     md_path = os.path.join(res_dir, f"e2e_{date}_{mode}_{seq}.md")
     md = []
     md.append(f"# 端到端评估 · {date} · {mode}")
-    md.append(f"- 答题模型：{config.CHAT_MODEL} · 判卷：{judge_model} · 思考：{config.CHAT_THINKING or '服务端默认'}")
+    md.append(f"- 答题：{config.CHAT_MODEL}（思考 {config.CHAT_THINKING or '默认'}）· 判卷：{judge_model}（关思考）")
     if avg_coverage is not None:
         md.append(f"- 平均要点覆盖率：{total_covered}/{total_kp} = {avg_coverage:.0%}")
     md.append(f"- 引用越界：{acc['hallucinated']} 处 | 平均延迟 {report['avg_latency_ms']}ms | 首token {report['avg_first_token_ms']}ms")

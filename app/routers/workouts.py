@@ -10,6 +10,7 @@ from app.db import User, WorkoutLog, get_db
 from app.repositories import records as records_repo
 from app.repositories.records import exercise_volume
 from app.schemas import WorkoutIn
+from app.services import records as record_service
 
 router = APIRouter(prefix="/api/workouts", tags=["workouts"])
 
@@ -31,7 +32,7 @@ def parse_date_range(from_: str | None, to_: str | None) -> tuple[date | None, d
 
 
 def _fmt_num(value: float | int) -> int | float:
-    """整数容量输出 int（如 3500），非整数保留 float（如 1812.5）。空集会得到 int 0，须兼容。"""
+    """整数训练量输出 int（如 3500），非整数保留 float（如 1812.5）。空集会得到 int 0，须兼容。"""
     if isinstance(value, int):
         return value
     return int(value) if value.is_integer() else value
@@ -53,15 +54,7 @@ def create(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    log = WorkoutLog(
-        user_id=user.id,
-        date=body.date,
-        exercises=[item.model_dump(exclude_none=True) for item in body.exercises],
-        note=body.note,
-    )
-    db.add(log)
-    db.commit()
-    db.refresh(log)
+    log = record_service.save_workout(db, user.id, body)
     return resp.ok({"id": log.id, "volume": _fmt_num(exercise_volume(log.exercises))})
 
 
@@ -79,6 +72,17 @@ def list_workouts(
     return resp.ok({"totalVolume": total, "records": items})
 
 
+@router.put("/{workout_id}")
+def update_workout(
+    workout_id: int,
+    body: WorkoutIn,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    row = record_service.save_workout(db, user.id, body, record_id=workout_id)
+    return resp.ok(_record_out(row))
+
+
 @router.delete("/{workout_id}")
 def delete_workout(
     workout_id: int,
@@ -86,11 +90,7 @@ def delete_workout(
     db: Session = Depends(get_db),
 ):
     """删除一条训练记录（仅限本人）。"""
-    row = records_repo.get_workout(db, workout_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail="记录不存在")
-    if row.user_id != user.id:
-        raise HTTPException(status_code=403, detail="无权操作该记录")
+    row = record_service.owned_record(db, WorkoutLog, user.id, workout_id)
     db.delete(row)
     db.commit()
     return resp.ok()

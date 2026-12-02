@@ -3,8 +3,8 @@ import os
 import datetime as dt
 from datetime import datetime
 
-from sqlalchemy import JSON, Text, create_engine, String
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy import ForeignKey, JSON, Text, create_engine, String
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 from app import config
 
@@ -102,6 +102,47 @@ class DietLog(Base):
     content: Mapped[str] = mapped_column(String(2000))
     avoid: Mapped[list | None] = mapped_column(JSON, default=None)   # 历史兼容
     created_at: Mapped[datetime] = mapped_column(default=datetime.now)
+    items: Mapped[list["DietLogItem"]] = relationship(
+        back_populates="diet", cascade="all, delete-orphan", lazy="selectin", order_by="DietLogItem.id"
+    )
+
+
+class FoodCatalog(Base):
+    __tablename__ = "food_catalog"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    aliases: Mapped[list[str]] = mapped_column(JSON, default=list)
+    kcal_per_100g: Mapped[float]
+    protein_per_100g: Mapped[float]
+    source: Mapped[str] = mapped_column(String(500))
+
+
+class DietLogItem(Base):
+    """保留确认时的食物营养数据，食物库更新后历史结果仍可追溯。"""
+
+    __tablename__ = "diet_log_item"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    diet_log_id: Mapped[int] = mapped_column(ForeignKey("diet_log.id", ondelete="CASCADE"), index=True)
+    food_id: Mapped[str] = mapped_column(String(64))
+    food_name: Mapped[str] = mapped_column(String(100))
+    grams: Mapped[float]
+    kcal_per_100g: Mapped[float]
+    protein_per_100g: Mapped[float]
+    source: Mapped[str] = mapped_column(String(500))
+    diet: Mapped[DietLog] = relationship(back_populates="items")
+
+
+class DietSubmission(Base):
+    """同一用户重复确认草稿时复用原记录。"""
+
+    __tablename__ = "diet_submission"
+
+    user_id: Mapped[int] = mapped_column(primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    diet_log_id: Mapped[int | None] = mapped_column(index=True)
+    payload_hash: Mapped[str] = mapped_column(String(64))
 
 
 class Conversation(Base):

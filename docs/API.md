@@ -131,7 +131,7 @@ Query：`page, size, category?`
 }
 ```
 
-快速模式：`exercises` 里只填 `name`（weight/sets/reps 缺省，不入容量统计）。
+快速模式：`exercises` 里只填 `name`（weight/sets/reps 缺省，不入训练量统计）。
 返回：`data: { "id": 12, "volume": 3500 }`（volume = Σ weight×sets×reps）。
 
 ### GET /workouts?from=&to= —— 区间训练
@@ -143,6 +143,11 @@ Query：`page, size, category?`
   "volume": 3500, "exercises": [...], "note": "..." } ] } }
 ```
 
+### PUT /workouts/{id} —— 编辑一条训练记录
+
+提交与 POST 相同的完整训练内容。返回更新后的 `data: { id, date, volume, exercises, note }`。
+仅限本人，记录不存在返回 404，他人记录返回 403。
+
 ### DELETE /workouts/{id} —— 删除一条训练记录
 
 仅限本人（他人记录 403）。返回：`{ "code": 1, "data": null }`。
@@ -150,24 +155,56 @@ Query：`page, size, category?`
 ### POST /metrics —— 记体重/体征
 
 入参：`{ "date": "2026-11-02", "weight": 72.3, "bodyFat": null, "sleepHours": 7.5, "soreness": 3 }`
-（bodyFat 预留；sleepHours 睡眠时长小时、soreness 酸痛度 1~5，用于恢复线问答）
+
+`weight`（kg）、`bodyFat`（%）、`sleepHours`（小时）、`soreness`（1–5）至少提供一项。
+例如仅记录睡眠可以提交 `{ "date": "2026-11-02", "sleepHours": 7.5 }`。
 
 返回：`data: { "id": 5 }`
 
 ### GET /metrics?from=&to=
 
-返回：`data: { "latest": { "date": "2026-11-02", "weight": 72.3, "sleepHours": 7.5, "soreness": 3 }, "delta": -0.6, "series": [ { "date": "...", "weight": 72.9, "sleepHours": 7.0, "soreness": 2 }, ... ] }`
+`data` 包含以下字段。
+
+- `records` 是区间内的全部体征记录，每条包含 `id`、`date`、`weight`、`bodyFat`、`sleepHours`、`soreness`。
+- `series` 是含体重的记录序列，每条保留 `date`、`weight`、`sleepHours`、`soreness`。
+- `latest` 是序列最后一条，没有称重记录时为 `null`。
+- `delta` 是区间内末次称重减首次称重，保留一位小数。称重少于两次时为 `null`。
+
+### PUT /metrics/{id} —— 编辑一条体征记录
+
+提交与 POST 相同的完整体征内容。返回 `data` 中更新后的记录，字段同 `records` 的单项。
+仅限本人，记录不存在返回 404，他人记录返回 403。
+
+### DELETE /metrics/{id} —— 删除一条体征记录
+
+仅限本人（他人记录 403）。返回 `{ "code": 1, "data": null }`。
 
 ### POST /diets —— 记一餐饮食
 
 入参：`{ "date": "2026-11-02", "meal": "午餐", "content": "鸡胸肉+糙米+西兰花" }`
 （meal 可选：早餐/午餐/晚餐，分餐分别提交；avoid 为历史兼容字段，表单已不再提交——忌口只走偏好长期忌口）
 
-返回：`data: { "id": 3 }`
+可以附上 `items: [{ "foodId": "usda-171477", "grams": 150 }]` 保存用户确认过的营养明细。
+后端按食物 ID 查询每 100 克数值，计算后保存原始数值和来源。`requestId` 为预览回传的 UUID，同一用户以同一 UUID 重试相同内容时返回原记录，内容不一致或原记录已删除时返回 409。
+
+返回 `data: { "id": 3, "nutrition": { "kcal": 247.5, "proteinG": 46.53 } }`。纯文字记录的 `nutrition` 为 `null`。
+
+### GET /diets/foods —— 查询食物库
+
+返回 `data.foods`，包含 `id`、`name`、`aliases`、`kcalPer100g`、`proteinPer100g`、`source`。应用启动时从 `material/food_catalog.json` 增量导入，以 `id` 更新已有食物。历史饮食明细保留保存时的营养值和来源。
+
+### POST /diets/preview —— 识别并预览饮食
+
+提交 `{ "date": "2026-11-02", "content": "午饭吃了150克熟鸡胸肉和100克米饭" }`，可选 `meal`。返回用于确认的 `requestId`、`date`、`meal`、`content`、`items` 和 `nutrition`。每项含 `name`、`portion`（原文份量）、`grams`、`foodId`、`candidates`。食物需确认或原文份量无法换算时，对应的 `foodId` 或 `grams` 为 `null`，整餐 `nutrition` 也为 `null`。此接口只预览，调用 `POST /diets` 后才生成记录。
 
 ### GET /diets?from=&to=
 
-返回：`data: { "records": [ { "id": 3, "date": "...", "meal": "午餐", "content": "...", "avoid": [...] } ] }`
+`data.records` 每条含 `id`、`date`、`meal`、`content`、`avoid`、`items`、`nutrition`。`items` 展示食物条目、克数、来源、每 100 克及实际份量的营养值。`data.nutritionByDate` 按天返回营养合计、已计算和仅文字的记录数。
+
+### PUT /diets/{id} —— 编辑一条饮食记录
+
+提交饮食日期、餐次和内容，返回更新后的记录。省略 `items` 时保留现有营养明细，传空数组可清除明细，传入新明细则重新计算。
+省略兼容字段 `avoid` 时保留原值。仅限本人，记录不存在返回 404，他人记录返回 403。
 
 ### DELETE /diets/{id} —— 删除一条饮食记录
 
@@ -193,7 +230,7 @@ event: citations
 data: [{"idx":1,"docTitle":"腿部训练计划","source":"第2章","text":"深蹲日安排……"}]
 
 event: message
-data: {"delta":"你本周训练总容量"}
+data: {"delta":"你本周训练量"}
 
 event: message
 data: {"delta":" 12000kg，体重下降 0.6kg [1]"}
@@ -205,16 +242,18 @@ data: {"conversationId":2,"messageId":9}
 | event | 触发 | data |
 | --- | --- | --- |
 | citations | 首个 token 前 | 引用数组 `[{idx, docTitle, source, text(前80字)}]` |
+| diet_preview | Agent 生成饮食营养草稿后 | 与 `POST /diets/preview` 的 `data` 相同，前端打开卡片供用户确认 |
 | message | 逐 token | `{delta}` |
 | done | 结束 | `{conversationId, messageId}` |
 | error | 上游失败 | `{message}` |
 
-后端每次提问都**先检索 topK 文档块**、再聚合 SQLite 真实数据（容量/体重/睡眠/酸痛/目标进度/近期饮食），
+后端每次提问都**先检索 topK 文档块**、再聚合 SQLite 真实数据（训练量/体重/睡眠/酸痛/目标进度/近期饮食），
 分别作为【资料】块与【我的数据】块拼进 Prompt；用哪个来源、以及"记录不足/没有相关内容"等
 退化话术，均由模型按系统提示词自行判断，禁止编造。
 
-另有工具调用模式（`AGENT_MODE=on`）：模型先自选 `search_docs` / `get_my_data` 工具、多轮调用后再作答，
-上文 SSE 事件与引用协议不变；`AGENT_MODE=off` 走上述固定管道。
+另有工具调用模式（`AGENT_MODE=on`）：先固定检索与聚合，模型可以选择记录工具或直接回答。
+`preview_diet` 生成待确认的饮食营养草稿，纯文字饮食可通过 `log_diet` 直接记录。
+`AGENT_MODE=off` 走固定管道。
 
 ## 6. 会话与反馈
 
@@ -227,9 +266,31 @@ data: {"conversationId":2,"messageId":9}
 
 ### GET /stats
 
-返回：
+`data` 保留原有的 `docCount`、`logDays`、`qaCount`、`positiveRate`、`latestWeight` 和 `weekVolume`，并增加 `progress`，供首页展示周复盘、体重与恢复。
 
 ```json
-{ "data": { "docCount": 4, "logDays": 12, "qaCount": 30,
-  "positiveRate": 0.85, "latestWeight": 72.3, "weekVolume": 12000 } }
+{
+  "training": {
+    "recent7": { "startDate": "2026-11-26", "endDate": "2026-12-02", "sessions": 3, "sessionsWithVolume": 2, "volume": 4200 },
+    "previous7": { "startDate": "2026-11-19", "endDate": "2026-11-25", "sessions": 2, "sessionsWithVolume": 2, "volume": 3800 },
+    "recent30": { "startDate": "2026-11-03", "endDate": "2026-12-02", "sessions": 8, "sessionsWithVolume": 7, "volume": 12300 },
+    "sessionsDelta": 1,
+    "volumeDelta": 400
+  },
+  "weight": {
+    "latest": { "value": 72.3, "date": "2026-12-02" },
+    "recordedDays": 2,
+    "firstDate": "2026-11-10",
+    "lastDate": "2026-12-02",
+    "delta": -0.6
+  },
+  "recovery": {
+    "sleep": { "averageHours": 7.5, "recordedDays": 2, "latestDate": "2026-12-01" },
+    "soreness": { "value": 2, "date": "2026-11-30" }
+  }
+}
 ```
+
+- 近 7 天含今天，前 7 天为紧接在前的七个自然日。每条训练记录计作一次，同日多练可分别计数。负重总量只累加重量、组数、次数齐全的动作，保留至多两位小数。区间内无可计算数据时 `volume` 为 `null`，两段都有可计算数据时才提供 `volumeDelta`。兼容字段 `weekVolume` 在 `volume` 为 `null` 时继续返回 `0`。
+- `weight.latest` 是最近一次实际称重，允许早于近 30 天。其余体重字段只统计近 30 天，`recordedDays` 按不同日期计数，`delta` 需要至少两条称重记录。
+- 睡眠按近 7 天中有记录的日期计算，每天取最后一条含睡眠的记录。没有睡眠记录时，`averageHours` 和 `latestDate` 为 `null`。`soreness` 是最近一条记录的评分和日期，没有记录时为 `null`。

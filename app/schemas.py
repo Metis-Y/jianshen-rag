@@ -1,7 +1,9 @@
 """请求/响应模型（docs/05 契约的载体）。"""
 import datetime
+from typing import Self
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class RegisterIn(BaseModel):
@@ -34,7 +36,7 @@ class MeOut(BaseModel):
 
 
 class ExerciseIn(BaseModel):
-    """单个动作：name 必填；weight/sets/reps 可选正整数，三项齐全才计入容量。"""
+    """单个动作：name 必填；weight/sets/reps 可选正整数，三项齐全才计入训练量。"""
 
     name: str = Field(min_length=1, max_length=100)
     weight: float | None = Field(default=None, gt=0)
@@ -49,22 +51,43 @@ class WorkoutIn(BaseModel):
 
 
 class MetricIn(BaseModel):
-    """bodyFat 预留；sleepHours/soreness 已启用（恢复线问答），均可不传。"""
+    """体重、体脂、睡眠和酸痛均可独立记录。"""
 
     model_config = ConfigDict(populate_by_name=True)
 
     date: datetime.date
-    weight: float = Field(gt=0)
+    weight: float | None = Field(default=None, gt=0)
     body_fat: float | None = Field(default=None, gt=0, alias="bodyFat")
     sleep_hours: float | None = Field(default=None, ge=0, alias="sleepHours")
     soreness: int | None = Field(default=None, ge=1, le=5)
 
+    @model_validator(mode="after")
+    def require_measurement(self) -> Self:
+        values = (self.weight, self.body_fat, self.sleep_hours, self.soreness)
+        if all(value is None for value in values):
+            raise ValueError("至少填写体重、体脂、睡眠、酸痛中的一项")
+        return self
 
-class DietIn(BaseModel):
+
+class DietItemIn(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    food_id: str = Field(alias="foodId", min_length=1, max_length=64)
+    grams: float = Field(gt=0, le=10000, allow_inf_nan=False)
+
+
+class DietPreviewIn(BaseModel):
     date: datetime.date
     meal: str | None = Field(default=None, max_length=16)   # 早餐/午餐/晚餐（可选）
     content: str = Field(min_length=1, max_length=2000)
+
+
+class DietIn(DietPreviewIn):
+    model_config = ConfigDict(populate_by_name=True)
+
     avoid: list[str] | None = None   # 历史兼容字段，前端表单已不提交
+    items: list[DietItemIn] | None = Field(default=None, max_length=20)
+    request_id: UUID | None = Field(default=None, alias="requestId")
 
 
 class StrengthGoalIn(BaseModel):

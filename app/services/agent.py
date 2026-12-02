@@ -1,11 +1,13 @@
-"""Agent 问答（层1）：模型自选工具、多轮调用后回答（流式写法）。
+"""Agent 问答：固定读（检索 + 聚合）→ 模型调用业务工具或直接回答。
 
-与固定管道（app/services/rag.py 的 answer_stream）分离。每一轮都走流式：边收边攒
-正文与工具调用片段，按"这轮有没有 tool_calls"判断该继续调工具还是给出最终答案——
-因此最终答案只生成一次，不会先非流式生成再丢弃重生成。
+检索与聚合不再作为工具暴露给模型，由本层固定调用：先检索得到【资料】块、再聚合得到
+【我的数据】块，拼进首条 user 消息。工具支持保存记录和生成饮食营养确认草稿。
+多轮循环里，本轮有 tool_calls 就执行并继续，否则本轮正文即
+最终答案（只生成一次，不二次流式）。
 
 共享的 SSE 帧、系统提示词、数据块渲染、落库从 rag.py 复用；异常降级回固定管道。
 """
+import datetime as dt
 import json
 import logging
 from typing import Iterator
@@ -14,15 +16,25 @@ from openai import OpenAI
 
 from app import config
 from app.db import SessionLocal, User
-from app.services import tools
-from app.services.rag import _SYSTEM_PROMPT, _my_data_block, _persist, answer_stream, sse
+from app.repositories.summary import summarize
+from app.services import index, tools
+from app.services.rag import (
+    _SYSTEM_PROMPT,
+    _materials_block,
+    _my_data_block,
+    _persist,
+    answer_stream,
+    sse,
+)
 
 log = logging.getLogger("app")
 
-# 追加到系统提示词之后的工具使用说明（轮数上限与 _MAX_ROUNDS 保持一致）
+# 追加到系统提示词之后的写工具说明（轮数上限与 _MAX_ROUNDS 保持一致）
 _AGENT_TOOL_HINT = (
-    "你可以调用工具：资料类问题先用 search_docs 检索并引用返回里的 [n] 编号；"
-    "关于用户自身状态的问题先用 get_my_data 查真实记录。必要时再追问，最多五轮。"
+    "你可以调用写工具帮用户记录：log_workout 记训练、log_metric 记体重/睡眠/酸痛、"
+    "log_diet 记饮食、set_goal 改目标/忌口/目标体重/力量目标。"
+    "用户要求计算某餐营养或记录包含份量的饮食，用 preview_diet 生成确认草稿，勿再调用 log_diet。"
+    "只有用户明确要记录或改目标时才调用写工具；其它问题直接用上面的资料与数据回答。"
 )
 
 # 工具循环轮数上限：超过后强制生成最终回答
@@ -62,37 +74,6 @@ def _stream_turn(client: OpenAI, messages: list[dict]) -> tuple[str, list[dict],
     return text, [calls[i] for i in sorted(calls)], finish
 
 
-def _build_citations(collected: list[dict]) -> list[dict]:
-    """把收集到的检索命中块按全局顺序编号，生成 citations 事件数据。
-
-正文里模型标注的 [n] 就是这里的 idx；生成最终回答前调用它拿到编号。
-    """
-    return [
-        {
-            "idx": i,
-            "docTitle": h["doc_title"],
-            "source": h.get("source") or "",
-            "text": (h.get("text") or "")[:80],
-        }
-        for i, h in enumerate(collected, start=1)
-    ]
-
-
-def _render_search_hits(new_hits: list[dict], collected: list[dict], seen: set) -> str:
-    """把新命中块去重、全局编号后渲染成文本（编号必须在最终生成前让模型看到才能标 [n]）。"""
-    parts: list[str] = []
-    for h in new_hits:
-        key = (h.get("doc_id"), h.get("seq"))
-        if key in seen:
-            continue
-        seen.add(key)
-        collected.append(h)
-        j = len(collected)
-        src = f"（{h['source']}）" if h.get("source") else ""
-        parts.append(f"[{j}]《{h['doc_title']}》{src}\n{h['text']}")
-    return "\n\n".join(parts) if parts else "未检索到相关内容"
-
-
 def agent_answer_stream(
     user: User,
     question: str,
@@ -109,35 +90,65 @@ def agent_answer_stream(
             yield sse("error", {"message": "CHAT_API_KEY 未配置"})
             return
 
+        # 1) 固定读：检索 + 聚合（不经过模型）
+        try:
+            chunks = index.retrieve(user.id, question, document_ids=document_ids)
+        except Exception:
+            log.exception("写模式检索失败 user=%s", user.id)
+            state["errored"] = True
+            yield sse("error", {"message": "检索服务异常，请稍后重试"})
+            return
+        snap = summarize(db, user.id)
+
+        citations = [
+            {
+                "idx": i,
+                "docTitle": c["doc_title"],
+                "source": c["source"],
+                "text": (c["text"] or "")[:80],
+            }
+            for i, c in enumerate(chunks, start=1)
+        ]
+
+        # 2) Prompt 组装（与固定管道同款双块 + 问题）
+        blocks: list[str] = []
+        if chunks:
+            blocks.append(_materials_block(chunks))
+        my_data = _my_data_block(snap)
+        if my_data:
+            blocks.append(f"【我的数据】\n{my_data}")
+        prompt = "\n\n".join(blocks + [f"问题：{question}"]) if blocks else question
+
+        # 注入今日日期，让模型能正确填"昨天/前天"的 date
+        today = dt.date.today().isoformat()
+        messages = [
+            {"role": "system", "content": _SYSTEM_PROMPT + _AGENT_TOOL_HINT + f"（今天是 {today}）"},
+            {"role": "user", "content": prompt},
+        ]
+
         client = OpenAI(
             api_key=config.CHAT_API_KEY,
             base_url=config.CHAT_BASE_URL,
             timeout=config.CHAT_TIMEOUT,
         )
 
-        messages = [
-            {"role": "system", "content": _SYSTEM_PROMPT + _AGENT_TOOL_HINT},
-            {"role": "user", "content": question},
-        ]
-
-        collected: list[dict] = []
-        seen: set = set()
+        # 3) 写工具循环：本轮无 tool_calls 即最终答案
         final_text = ""
+        diet_result = None
         try:
             for _ in range(_MAX_ROUNDS):
                 turn_text, tool_calls, finish = _stream_turn(client, messages)
                 if not tool_calls:
-                    # 本轮就是最终答案，无需再生成
                     final_text = turn_text
                     break
                 if finish == "length":
-                    # 被 max_tokens 截断：半截工具调用不可靠，放弃本轮，转兜底最终生成
+                    # 被 max_tokens 截断：工具调用不可靠，放弃本轮，转兜底最终生成
                     final_text = ""
                     break
 
-                # 先把 assistant 的工具调用消息回填，再逐条回填工具结果
                 for i, c in enumerate(tool_calls):
                     c["_cid"] = c["id"] or f"call_{i}"
+                has_diet_preview = any(call["name"] == "preview_diet" for call in tool_calls)
                 messages.append(
                     {
                         "role": "assistant",
@@ -153,33 +164,35 @@ def agent_answer_stream(
                     }
                 )
                 for c in tool_calls:
-                    name = c["name"]
                     args = json.loads(c["args"] or "{}")
-                    result = tools.execute(user, db, name, args, document_ids)
-                    if result.get("error"):
-                        content = f"工具执行失败，请基于已有信息回答：{result['error']}"
+                    if c["name"] == "preview_diet":
+                        if diet_result is None:
+                            args["content"] = question
+                            diet_result = tools.execute(user, db, "preview_diet", args, document_ids)
+                            if diet_result.get("data"):
+                                yield sse("diet_preview", diet_result["data"]["dietPreview"])
+                        result = diet_result
+                    elif c["name"] == "log_diet" and (has_diet_preview or diet_result is not None):
+                        result = {"data": {"message": "本餐由用户通过营养草稿确认保存。"}}
                     else:
-                        data = result.get("data")
-                        if name == "search_docs":
-                            content = _render_search_hits(data or [], collected, seen)
-                        elif name == "get_my_data":
-                            snap = data or {}
-                            if snap.get("has_any_workout") or snap.get("has_any_metric") or snap.get("has_any_diet"):
-                                content = _my_data_block(snap)
-                            else:
-                                content = "没有任何记录"
-                        else:
-                            content = "未知工具"
+                        result = tools.execute(user, db, c["name"], args, document_ids)
+                    content = (
+                        result["data"]["message"]
+                        if result.get("data")
+                        else f"工具执行失败：{result.get('error')}"
+                    )
                     messages.append({"role": "tool", "tool_call_id": c["_cid"], "content": content})
+                if has_diet_preview and all(call["name"] in ("preview_diet", "log_diet") for call in tool_calls):
+                    final_text = diet_result["data"]["message"] if diet_result.get("data") else diet_result["error"]
+                    break
         except Exception:
-            log.warning("agent 循环失败，降级固定管道 user=%s", user.id)
+            log.warning("写工具循环失败，降级固定管道 user=%s", user.id)
             yield from answer_stream(user, question, document_ids, conversation_id, state)
             return
 
-        citations = _build_citations(collected)
         yield sse("citations", citations)
 
-        # 五轮都在调工具、始终没给正文时，强制生成一次兜底
+        # 多轮一直在调工具、始终没给正文时，强制生成一次兜底答案
         if not final_text:
             try:
                 resp = client.chat.completions.create(
@@ -193,7 +206,7 @@ def agent_answer_stream(
                 )
                 final_text = resp.choices[0].message.content or ""
             except Exception:
-                log.exception("agent 强制生成失败 user=%s", user.id)
+                log.exception("写模式兜底生成失败 user=%s", user.id)
                 state["errored"] = True
                 yield sse("error", {"message": "回答生成失败，请重试"})
                 return
