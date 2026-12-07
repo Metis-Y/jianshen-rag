@@ -20,7 +20,6 @@ log = logging.getLogger("app")
 _COLLECTION_NAME = "kb_main"
 _EMBED_BATCH = 32          # embedding 请求批量上限兜底（硅基流动等平台的稳定批量）
 _META_TEXT_MAX = 200       # 元数据文本截断，避免超长文件名/来源撑爆 Chroma 元数据
-_COARSE_FACTOR = 4         # 粗召回候选 = top_k × 4（不低于 16），进入 rerank 精排
 
 # 本地持久化向量库客户端：数据以目录形式落盘在 CHROMA_DB_PATH，重启后自动恢复
 # Settings(anonymized_telemetry=False)：关闭 Chroma 的匿名使用统计上报
@@ -155,6 +154,11 @@ def _rerank(question: str, hits: list[dict], with_scores: bool = False) -> list[
     return ordered
 
 
+def dense_recall_limit(top_k: int) -> int:
+    """向量召回至少覆盖调用方要求的最终返回条数。"""
+    return max(int(top_k), config.DENSE_RECALL_K)
+
+
 @mlflow.trace(name="retrieve")
 def retrieve(
     owner_id: int,
@@ -190,7 +194,7 @@ def retrieve(
 
     # 向量化 question（embedding 维度直接透传，无特殊处理）
     query_vec = _embed([question])[0]
-    recall_k = max(int(top_k) * _COARSE_FACTOR, 16)
+    recall_k = dense_recall_limit(top_k)
     # collection.query：向量近邻检索，n_results 为召回条数；where 先按 metadata 过滤再比距离
     result = _collection.query(
         query_embeddings=[query_vec],

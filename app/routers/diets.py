@@ -22,6 +22,7 @@ def _record_out(row: DietLog) -> dict:
         "avoid": row.avoid or [],
         "items": [nutrition.item_out(item) for item in row.items],
         "nutrition": nutrition.totals(row.items),
+        "itemsMissingNutrition": nutrition.missing_items(row.items),
     }
 
 
@@ -32,7 +33,9 @@ def create(
     db: Session = Depends(get_db),
 ):
     row = record_service.save_diet(db, user.id, body)
-    return resp.ok({"id": row.id, "nutrition": nutrition.totals(row.items)})
+    return resp.ok({
+        "id": row.id, "nutrition": nutrition.totals(row.items), "itemsMissingNutrition": nutrition.missing_items(row.items),
+    })
 
 
 @router.get("/foods")

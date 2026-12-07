@@ -19,8 +19,9 @@ data/uploads/
 /data/
 # 内部设计文档（本地保留，不入版本控制）
 /design/
-# 评估结果（运行产物，不入版本控制）
-/results/
+# 评估结果是运行产物，题库作为可复现输入纳入版本控制
+/results/*
+!/results/agent_eval_cases.json
 # MLflow 本地追踪存储（运行产物）
 /mlflow.db
 /mlartifacts/

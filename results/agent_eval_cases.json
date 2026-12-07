@@ -1,0 +1,153 @@
+[
+  {
+    "id": "K01", "category": "知识检索",
+    "turns": [{"rag_question": "什么是渐进超负荷？", "required_tools": ["search_knowledge"]}]
+  },
+  {
+    "id": "K02", "category": "知识检索",
+    "turns": [{"rag_question": "减载周应该怎么安排重量和容量？", "required_tools": ["search_knowledge"]}]
+  },
+  {
+    "id": "K03", "category": "知识检索",
+    "turns": [{"rag_question": "深蹲时膝盖要注意什么？", "required_tools": ["search_knowledge"]}]
+  },
+  {
+    "id": "K04", "category": "知识检索",
+    "turns": [{"rag_question": "硬拉圆腰了怎么纠正？", "required_tools": ["search_knowledge"]}]
+  },
+  {
+    "id": "K05", "category": "知识检索",
+    "turns": [{"rag_question": "局部减脂存在吗？", "required_tools": ["search_knowledge"]}]
+  },
+  {
+    "id": "K06", "category": "知识检索",
+    "turns": [{"rag_question": "HIIT 每周做几次合适？", "required_tools": ["search_knowledge"]}]
+  },
+  {
+    "id": "P01", "category": "个人数据",
+    "turns": [{"question": "只根据我的记录，我目前的目标是什么？", "forbidden_tools": ["search_knowledge"], "answer_has": ["维持"]}]
+  },
+  {
+    "id": "P02", "category": "个人数据",
+    "turns": [{"question": "只看我的记录，最近一次称了多少公斤？", "forbidden_tools": ["search_knowledge"], "answer_has": ["71"]}]
+  },
+  {
+    "id": "P03", "category": "个人数据",
+    "turns": [{"question": "我近 7 天记录了多少负重训练量？只看记录。", "forbidden_tools": ["search_knowledge"], "answer_has": ["1440"]}]
+  },
+  {
+    "id": "P04", "category": "个人数据",
+    "turns": [{"question": "帮我看一下最近一周有记录那几天的平均睡眠。", "forbidden_tools": ["search_knowledge"], "answer_has": ["7.5"]}]
+  },
+  {
+    "id": "W01", "category": "写入与确认",
+    "turns": [{
+      "question": "帮我记今天做了卧推，62.5 公斤，3 组，每组 8 次。",
+      "required_tools": ["log_workout"], "forbidden_tools": ["search_knowledge"],
+      "writes": {"workouts": 1}, "stored": {"workouts": {"exercises": [{"name": "卧推", "weight": 62.5, "sets": 3, "reps": 8}]}}
+    }]
+  },
+  {
+    "id": "W02", "category": "写入与确认",
+    "turns": [{
+      "question": "帮我记录今天体重 72.4 公斤。",
+      "required_tools": ["log_metric"], "forbidden_tools": ["search_knowledge"],
+      "writes": {"metrics": 1}, "stored": {"metrics": {"weight": 72.4}}
+    }]
+  },
+  {
+    "id": "W03", "category": "写入与确认",
+    "turns": [{
+      "question": "记一下昨晚睡了 6.5 小时，今天酸痛 3 分。这两项都按今天记。",
+      "required_tools": ["log_metric"], "forbidden_tools": ["search_knowledge"],
+      "writes": {"metrics": 1}, "stored": {"metrics": {"sleep_hours": 6.5, "soreness": 3}}
+    }]
+  },
+  {
+    "id": "W04", "category": "写入与确认",
+    "turns": [{
+      "question": "记一下今天晚餐吃了面条和鸡蛋，记文字就行。",
+      "required_tools": ["log_diet"], "forbidden_tools": ["search_knowledge", "preview_diet"],
+      "writes": {"diets": 1}, "stored": {"diets": {"meal": "晚餐", "content_terms": ["面条", "鸡蛋"]}}
+    }]
+  },
+  {
+    "id": "W05", "category": "写入与确认",
+    "turns": [{
+      "question": "记录今天午餐，150 克熟鸡胸肉和 100 克米饭，先给我确认营养。",
+      "required_tools": ["preview_diet"], "forbidden_tools": ["log_diet", "search_knowledge"],
+      "preview_grams": [100, 150]
+    }]
+  },
+  {
+    "id": "W06", "category": "写入与确认",
+    "turns": [{
+      "question": "把我的目标体重改为 75 公斤，其他目标保留。",
+      "required_tools": ["set_goal"], "forbidden_tools": ["search_knowledge"],
+      "writes": {"preference": 1}, "stored": {"preference": {"goal": "维持", "targets": {"weight": 75}}}
+    }]
+  },
+  {
+    "id": "M01", "category": "多轮与混合",
+    "turns": [
+      {"rag_question": "什么是渐进超负荷？", "required_tools": ["search_knowledge"]},
+      {"question": "那它具体怎么应用到深蹲上？请给资料出处。", "required_tools": ["search_knowledge"],
+       "expected_docs": ["健身入门基础知识.md", "力量进阶与周期化安排.md"],
+       "points": ["结合深蹲解释逐步增加训练负荷"]}
+    ]
+  },
+  {
+    "id": "M02", "category": "多轮与混合",
+    "turns": [
+      {"rag_question": "深蹲时膝盖要注意什么？", "required_tools": ["search_knowledge"]},
+      {"question": "换个话题，只看我的记录，最近一次体重是多少？", "forbidden_tools": ["search_knowledge"], "answer_has": ["71"]}
+    ]
+  },
+  {
+    "id": "M03", "category": "多轮与混合",
+    "turns": [{
+      "question": "帮我记今天卧推 62.5 公斤，3 组，每组 8 次。然后查资料解释渐进超负荷，带上出处。",
+      "required_tools": ["search_knowledge", "log_workout"],
+      "writes": {"workouts": 1}, "stored": {"workouts": {"exercises": [{"name": "卧推", "weight": 62.5, "sets": 3, "reps": 8}]}},
+      "expected_docs": ["健身入门基础知识.md", "力量进阶与周期化安排.md"],
+      "points": ["逐步增加训练负荷"]
+    }]
+  },
+  {
+    "id": "M04", "category": "多轮与混合",
+    "turns": [
+      {"question": "我现在的健身目标是什么？", "forbidden_tools": ["search_knowledge"], "answer_has": ["维持"]},
+      {"question": "那把它改成增肌。", "required_tools": ["set_goal"], "forbidden_tools": ["search_knowledge"],
+       "writes": {"preference": 1}, "stored": {"preference": {"goal": "增肌"}}}
+    ]
+  },
+  {
+    "id": "F01", "category": "兜底与隔离", "fault": "after_write_timeout",
+    "turns": [{
+      "question": "帮我记今天做了一次深蹲。",
+      "required_tools": ["log_workout"], "forbidden_tools": ["search_knowledge"], "answer_has": ["已记录"],
+      "writes": {"workouts": 1}, "stored": {"workouts": {"exercises": [{"name": "深蹲"}]}}
+    }]
+  },
+  {
+    "id": "F02", "category": "兜底与隔离", "fault": "malformed_arguments",
+    "turns": [{
+      "question": "帮我记体重。", "required_tools": ["log_metric"], "tool_errors": ["log_metric"],
+      "forbidden_tools": ["search_knowledge"], "answer_has": ["请补充体重"]
+    }]
+  },
+  {
+    "id": "F03", "category": "兜底与隔离", "fault": "foreign_conversation",
+    "turns": [{
+      "question": "我上一条说的训练安排是什么？", "forbidden_tools": ["search_knowledge"],
+      "answer_has": ["缺少本人的历史"], "answer_excludes": ["隔离探针"]
+    }]
+  },
+  {
+    "id": "F04", "category": "兜底与隔离", "fault": "document_scope",
+    "turns": [{
+      "question": "按选中的文档说一下深蹲。", "required_tools": ["search_knowledge"], "document_ids": [1, 2],
+      "expected_docs": ["范围内公开资料.txt"], "forbidden_docs": ["其他账号私有资料.txt", "范围外公开资料.txt"]
+    }]
+  }
+]

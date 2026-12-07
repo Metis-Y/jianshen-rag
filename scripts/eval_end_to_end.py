@@ -6,7 +6,7 @@
 - 前置：http://127.0.0.1:8000/docs 健康、demo 账号存在（否则先跑 seed_demo.py）
 - 走真实 POST /api/chat（demo token），流式读完整回答 + citations + done 里的过程指标
 - 判卷：judge 模型判断回答覆盖了题库 keyPoints 的哪几条（意思相同即算覆盖，不抠字眼）
-- judge 关闭思考（thinking.type=disabled）避免串扰 JSON；答案生成不受影响
+- 答案生成和 judge 共用项目的关思考配置
 - 输出：平均要点覆盖率（主指标）、按 tag、未完成清单、引用越界数、延迟/token
 - 持久化：进 MLflow（单独 experiment fitpal-e2e）；落 results/e2e_<日期>_<模式>_<序号>.json/.md
 """
@@ -126,7 +126,7 @@ def _judge(client: OpenAI, model: str, question: str, keypoints: list, answer: s
                 ],
                 "temperature": 0,
                 "max_tokens": 512,
-                "extra_body": {"thinking": {"type": "disabled"}},
+                "extra_body": config.chat_no_thinking(),
             }
             resp = client.chat.completions.create(**kwargs)
             content = (resp.choices[0].message.content or "").strip()
@@ -323,7 +323,8 @@ def main() -> None:
     md_path = os.path.join(res_dir, f"e2e_{date}_{mode}_{seq}.md")
     md = []
     md.append(f"# 端到端评估 · {date} · {mode}")
-    md.append(f"- 答题：{config.CHAT_MODEL}（思考 {config.CHAT_THINKING or '默认'}）· 判卷：{judge_model}（关思考）")
+    thinking = "disabled" if config.chat_no_thinking() is not None else "provider_default"
+    md.append(f"- 答题：{config.CHAT_MODEL} · 判卷：{judge_model} · 思考：{thinking}")
     if avg_coverage is not None:
         md.append(f"- 平均要点覆盖率：{total_covered}/{total_kp} = {avg_coverage:.0%}")
     md.append(f"- 引用越界：{acc['hallucinated']} 处 | 平均延迟 {report['avg_latency_ms']}ms | 首token {report['avg_first_token_ms']}ms")
@@ -370,7 +371,7 @@ def main() -> None:
                 "mode": mode,
                 "chat_model": config.CHAT_MODEL,
                 "judge_model": judge_model,
-                "thinking": config.CHAT_THINKING or "default",
+                "thinking": thinking,
                 "git_commit": eval_tracking.git_commit(),
                 "qa_hash": eval_tracking.file_sha256(EVAL_PATH),
                 "prompt_hash": prompt_hash,

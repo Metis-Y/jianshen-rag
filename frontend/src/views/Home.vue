@@ -1,11 +1,30 @@
 <script setup>
 import { computed, ref, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
 import api from '../api.js'
 
-const router = useRouter()
-const me = ref(null)
+const props = defineProps({
+  account: { type: Object, default: null }
+})
+
 const stats = ref(null)
+const accountDetails = computed(() => {
+  const account = props.account
+  const rows = [
+    { label: '账号', value: account?.username ?? '—' },
+    { label: '目标', value: account?.goal || '—' },
+    { label: '忌口／过敏', value: account?.allergies?.join('、') || '—' }
+  ]
+  if (stats.value) {
+    const { docCount, logDays, qaCount, positiveRate } = stats.value
+    rows.push(
+      { label: '资料数', value: docCount },
+      { label: '训练天数', value: logDays },
+      { label: '问答次数', value: qaCount },
+      { label: '好评率', value: positiveRate == null ? '—' : `${Math.round(positiveRate * 100)}%` }
+    )
+  }
+  return rows
+})
 const progress = computed(() => stats.value?.progress)
 const periods = computed(() => {
   if (!progress.value) return []
@@ -22,79 +41,21 @@ function signed(value) {
 
 onMounted(async () => {
   try {
-    me.value = await api.get('/auth/me')
-  } catch (e) {
-    // 错误信息已由拦截器 alert；token 失效时 App.vue 会清除并跳转登录页
-  }
-  try {
     stats.value = await api.get('/stats')
-  } catch (e) {
-    // 错误信息已由拦截器 alert
+  } catch {
+    // 请求错误由接口拦截器提示。
   }
 })
-
-function goDocuments() {
-  router.push('/documents')
-}
-
-function goChat() {
-  router.push('/chat')
-}
-
-function goRecords() {
-  router.push('/records')
-}
-
-function logout() {
-  localStorage.removeItem('token')
-  router.replace('/login')
-}
 </script>
 
 <template>
-  <div class="page-center">
-    <el-card class="home-card">
-      <h2>欢迎，{{ (me && me.username) || '用户' }}</h2>
-      <p class="hint" style="margin: 12px 0 16px">
-        上传训练资料、记录每日训练，然后向助手提问你的进展
-      </p>
-      <p v-if="me && me.goal" class="hint" style="margin-bottom: 4px">
-        目标：{{ me.goal }}
-      </p>
-      <p
-        v-if="me && me.allergies && me.allergies.length"
-        class="hint"
-        style="margin-bottom: 12px"
-      >
-        忌口/过敏：{{ me.allergies.join('、') }}
-      </p>
-      <div v-if="stats" class="stats-grid">
-        <div class="stat">
-          <span class="stat-num">{{ stats.docCount }}</span>
-          <span class="stat-label">资料数</span>
-        </div>
-        <div class="stat">
-          <span class="stat-num">{{ stats.logDays }}</span>
-          <span class="stat-label">训练天数</span>
-        </div>
-        <div class="stat">
-          <span class="stat-num">{{ stats.qaCount }}</span>
-          <span class="stat-label">问答次数</span>
-        </div>
-        <div class="stat">
-          <span class="stat-num">
-            {{
-              stats.positiveRate != null
-                ? Math.round(stats.positiveRate * 100) + '%'
-                : '—'
-            }}
-          </span>
-          <span class="stat-label">好评率</span>
-        </div>
-      </div>
-      <template v-if="progress">
-        <section class="review">
-          <h3>周复盘</h3>
+  <main class="home-dashboard">
+    <h1>健身管家</h1>
+
+    <div class="home-board">
+      <div v-if="progress" class="progress-stack">
+        <section class="home-panel" aria-labelledby="training-heading">
+          <h2 id="training-heading">周复盘</h2>
           <div class="review-periods">
             <div v-for="period in periods" :key="period.startDate" class="review-period">
               <strong>{{ period.label }}</strong>
@@ -114,120 +75,133 @@ function logout() {
             </template>
           </p>
         </section>
-        <section class="review">
-          <h3>体重与恢复</h3>
-          <dl class="wellness">
-            <dt>最近体重</dt>
-            <dd>
-              <template v-if="progress.weight.latest">
-                {{ progress.weight.latest.value }} kg · {{ progress.weight.latest.date }}
-                <small class="review-note">
-                  近 30 天记录 {{ progress.weight.recordedDays }} 天
-                  <template v-if="progress.weight.delta != null">
-                    · {{ progress.weight.firstDate }} 至 {{ progress.weight.lastDate }}
-                    首末差 {{ signed(progress.weight.delta) }} kg
-                  </template>
-                  <template v-else> · 称重样本不足</template>
-                </small>
-              </template>
-              <span v-else class="review-note">暂无称重</span>
-            </dd>
-            <dt>近 7 天平均睡眠</dt>
-            <dd>
-              <template v-if="progress.recovery.sleep.recordedDays">
-                {{ progress.recovery.sleep.averageHours }} 小时
-                <small class="review-note">
-                  记录 {{ progress.recovery.sleep.recordedDays }}/7 天 · 最近 {{ progress.recovery.sleep.latestDate }}
-                </small>
-              </template>
-              <span v-else class="review-note">暂无睡眠记录</span>
-            </dd>
-            <dt>最近酸痛</dt>
-            <dd>
-              <template v-if="progress.recovery.soreness">
-                {{ progress.recovery.soreness.value }}/5 · {{ progress.recovery.soreness.date }}
-              </template>
-              <span v-else class="review-note">暂无酸痛记录</span>
-            </dd>
+
+        <section class="home-panel" aria-labelledby="recovery-heading">
+          <h2 id="recovery-heading">体重与恢复</h2>
+          <dl class="details">
+            <div class="detail-row">
+              <dt>最近体重</dt>
+              <dd>
+                <template v-if="progress.weight.latest">
+                  {{ progress.weight.latest.value }} kg · {{ progress.weight.latest.date }}
+                  <small class="review-note">
+                    近 30 天记录 {{ progress.weight.recordedDays }} 天
+                    <template v-if="progress.weight.delta != null">
+                      · {{ progress.weight.firstDate }} 至 {{ progress.weight.lastDate }}
+                      首末差 {{ signed(progress.weight.delta) }} kg
+                    </template>
+                    <template v-else> · 称重样本不足</template>
+                  </small>
+                </template>
+                <span v-else class="review-note">暂无称重</span>
+              </dd>
+            </div>
+            <div class="detail-row">
+              <dt>近 7 天平均睡眠</dt>
+              <dd>
+                <template v-if="progress.recovery.sleep.recordedDays">
+                  {{ progress.recovery.sleep.averageHours }} 小时
+                  <small class="review-note">
+                    记录 {{ progress.recovery.sleep.recordedDays }}/7 天 · 最近 {{ progress.recovery.sleep.latestDate }}
+                  </small>
+                </template>
+                <span v-else class="review-note">暂无睡眠记录</span>
+              </dd>
+            </div>
+            <div class="detail-row">
+              <dt>最近酸痛</dt>
+              <dd>
+                <template v-if="progress.recovery.soreness">
+                  {{ progress.recovery.soreness.value }}/5 · {{ progress.recovery.soreness.date }}
+                </template>
+                <span v-else class="review-note">暂无酸痛记录</span>
+              </dd>
+            </div>
           </dl>
         </section>
-      </template>
-      <div class="actions">
-        <el-button type="primary" @click="goChat">问答助手</el-button>
-        <el-button @click="goDocuments">资料管理</el-button>
-        <el-button @click="goRecords">训练记录</el-button>
-        <el-button @click="logout">退出登录</el-button>
       </div>
-    </el-card>
-  </div>
+
+      <section class="home-panel account-panel" aria-labelledby="account-heading">
+        <h2 id="account-heading">账号概览</h2>
+        <dl class="details">
+          <div v-for="detail in accountDetails" :key="detail.label" class="detail-row">
+            <dt>{{ detail.label }}</dt>
+            <dd>{{ detail.value }}</dd>
+          </div>
+        </dl>
+      </section>
+    </div>
+  </main>
 </template>
 
 <style scoped>
-.home-card {
+.home-dashboard {
+  --panel-border: #e0e6ef;
+  --muted-text: #52627a;
   width: 100%;
-  max-width: 520px;
-}
-
-.home-card :deep(.el-card__body) {
-  padding: 32px;
-}
-
-.stats-grid {
+  flex: 1;
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  margin-bottom: 20px;
+  align-content: start;
+  gap: 16px;
+  padding: 24px var(--app-gutter) 32px;
 }
 
-.stat {
-  background: #f9fafb;
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
-  padding: 10px 6px;
-  text-align: center;
+.home-dashboard h1 {
+  color: #14243a;
+  font-size: clamp(25px, 2.8vw, 34px);
+  line-height: 1.25;
 }
 
-.stat-num {
-  display: block;
+.home-board {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr);
+  align-items: start;
+  gap: 16px;
+}
+
+.progress-stack {
+  display: grid;
+  min-width: 0;
+  gap: 16px;
+}
+
+.account-panel {
+  grid-column: 2;
+}
+
+.home-panel {
+  min-width: 0;
+  padding: 16px clamp(14px, 2vw, 22px);
+  border: 1px solid var(--panel-border);
+  border-radius: 12px;
+  background: #fff;
+}
+
+.home-panel h2 {
+  margin-bottom: 12px;
   font-size: 18px;
-  font-weight: 600;
-  color: #1f2937;
-}
-
-.stat-label {
-  font-size: 12px;
-  color: #6b7280;
-}
-
-.review {
-  margin-bottom: 20px;
-}
-
-.review h3 {
-  margin-bottom: 8px;
-  font-size: 15px;
 }
 
 .review-periods {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  gap: 12px;
 }
 
 .review-period {
   display: grid;
   align-content: start;
   gap: 5px;
-  padding: 10px;
-  background: #f9fafb;
-  border: 1px solid #e5e7eb;
+  padding: 12px 14px;
+  background: #f7f9fc;
+  border: 1px solid var(--panel-border);
   border-radius: 8px;
   font-size: 13px;
 }
 
 .review-note {
   display: block;
-  color: #6b7280;
+  color: var(--muted-text);
   font-size: 12px;
   line-height: 1.5;
 }
@@ -236,26 +210,44 @@ function logout() {
   margin-top: 8px;
 }
 
-.wellness {
+.detail-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 8px 12px;
-  font-size: 13px;
+  grid-template-columns: clamp(110px, 18vw, 210px) minmax(0, 1fr);
+  gap: 4px 14px;
+  align-items: baseline;
+  padding: 8px 0;
+  font-size: 14px;
   line-height: 1.5;
 }
 
-.wellness dt {
-  color: #4b5563;
+.detail-row + .detail-row {
+  border-top: 1px solid var(--panel-border);
 }
 
-.actions {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+.detail-row dt {
+  color: var(--muted-text);
 }
 
-.actions .el-button {
-  width: 100%;
-  margin-left: 0;
+.detail-row dd {
+  overflow-wrap: anywhere;
+}
+
+.account-panel .detail-row {
+  grid-template-columns: minmax(96px, .7fr) minmax(0, 1fr);
+}
+
+@media (max-width: 760px) {
+  .home-board {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .account-panel {
+    grid-column: auto;
+  }
+}
+
+@media (max-width: 560px) {
+  .review-periods {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

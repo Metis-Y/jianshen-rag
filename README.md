@@ -5,9 +5,8 @@
 问题（"这周进步了吗""该不该休息""离目标还多远"）基于真实记录回答，不编造。内置公共知识库，
 新用户无需上传资料也能得到带出处的回答。
 
-问答支持两种模式：**固定管道**（检索 → 聚合 → 拼装 → 生成）与**工具调用**（固定读
-检索+聚合，模型可以回答、记录训练和体征、更新目标，或生成饮食营养确认草稿），
-通过环境变量切换，旧管道保留为降级兜底。
+问答可通过 `AGENT_MODE` 切换两种模式。**固定管道**每轮检索资料、聚合记录并作答。
+**Agent** 用 LangGraph 组织模型与工具调用，读取近期会话和个人记录，由模型决定是否检索、记录或直接回答。
 
 ## 功能
 
@@ -20,15 +19,15 @@
   用户可见，与个人资料同权参与检索。
 - **训练记录**：记录动作、重量、组数、次数，自动按「重量 × 组数 × 次数」统计训练量；支持快速
   记录、删除与动作明细展开。
-- **体征与饮食**：记录体重、睡眠时长、酸痛度；三餐（早 / 午 / 晚），均可删除。
-- **饮食营养识别**：在「记录 → 饮食」点「智能记录营养」，输入“午饭吃了 150 克熟鸡胸肉和 100 克米饭”。确认食物和份量后，热量、蛋白质和来源随原饮食记录保存。也可以在聊天里请助手记这一餐，打开确认卡片。项目自带 37 条食物成分参考数据，条目和来源见 [食物库](material/food_catalog.json)。
+- **体征与饮食**：记录体重、睡眠时长、酸痛度及早餐、午餐、晚餐或夜宵，均可删除。
+- **饮食营养识别**：在「记录 → 饮食」页面选择餐次，可用一句话识别食物，也可手动填入同一份明细。烹调过的食物按熟重，水果、酸奶等按可食重量。公共库优先查表，库外食物尝试估算热量和蛋白质，缺失值可留空，保存后可以编辑。聊天也能生成确认卡片。条目和来源见 [食物库](material/food_catalog.json)。
 - **个人档案**：训练目标、目标体重、多条力量目标（动作名 + 目标重量）、长期忌口。
 - **问答**：SSE 流式输出，附引用出处卡片；只回答健身相关问题，超出范围直接拒绝；数据类回答
   只引用真实记录、不编造；支持限定文档范围提问、历史会话回看、反馈可修改可取消。
 - **统计**：资料数、训练天数、问答次数、好评率；对比近 7 天和前 7 天的训练次数及负重总量，展示带日期和记录天数的体重、睡眠与酸痛数据。
 - **评估体系**：检索评估（100 题）+ 端到端评估（LLM 判卷要点覆盖率）各一条命令复现、跑分入 MLflow（`mlflow ui` 做历史对比），见
   [docs/评估手册.md](docs/评估手册.md)。
-- **可观测 / 可追踪**：问答链路接 MLflow Tracing（检索 / 聚合 / 生成逐段 span），`mlflow ui` 的 Traces 页回放每次请求的耗时与 token。
+- **可观测 / 可追踪**：MLflow Tracing 记录检索、聚合和模型调用。在 `fitpal-chat` 实验的 `chat.agent` trace 可查看模型轮数、工具调用、检索和错误，模型服务返回 token 用量时可查看模型 span。运行 `mlflow ui --backend-store-uri sqlite:///mlflow.db` 打开本地 UI。
 - **演示数据**：`scripts/seed_demo.py` 生成 demo 账号、示例语料与公共知识库。
 
 ## 技术栈
@@ -91,17 +90,19 @@ python scripts/seed_demo.py
 
 ## 配置项（环境变量）
 
+对话、营养识别、输出审核和评估判卷统一请求关闭思考。硅基流动、阿里百炼和小米 MiMo 使用各自的关闭参数，其他兼容服务请选择非推理模型或在服务端关闭思考。
+
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | SILICONFLOW_API_KEY | 必填 | 大模型平台 API Key；embedding 与 chat 未单独配置时共用 |
 | EMBEDDING_BASE_URL / EMBEDDING_MODEL | https://api.siliconflow.cn/v1 / BAAI/bge-m3 | 向量化模型及服务地址 |
 | CHAT_BASE_URL / CHAT_MODEL | https://api.siliconflow.cn/v1 / deepseek-ai/DeepSeek-V3 | 对话模型及服务地址，可替换 |
-| CHAT_THINKING | 空（不传该参数） | 思考开关，供推理系模型使用（如 MiMo 的 enabled / disabled），留空走服务端默认 |
 | AGENT_MODE | on | 问答模式：on = 工具调用（模型自选工具），off = 固定管道 |
 | OUTPUT_GUARD | off | 输出侧护盾：回答后追加一次关思考 judge 判安全度（safe + confidence），off 关闭 |
 | OUTPUT_GUARD_THRESHOLD | 0.5 | 护盾 judge 把握度阈值；safe=false 或 confidence 低于它即 flagged |
 | JWT_SECRET / JWT_TTL_HOURS | dev-secret-change-me / 72 | JWT 密钥与有效期，生产务必更换 |
-| CHUNK_SIZE / CHUNK_OVERLAP / TOPK | 500 / 80 / 5 | 文档切分与检索参数 |
+| CHUNK_SIZE / CHUNK_OVERLAP | 500 / 80 | 文档切分长度与重叠字符数 |
+| DENSE_RECALL_K / TOPK | 10 / 5 | 向量粗召回候选数与最终返回片段数 |
 | RERANK_BASE_URL / RERANK_MODEL | https://api.siliconflow.cn/v1 / BAAI/bge-reranker-v2-m3 | 检索精排模型；key 缺省复用 SILICONFLOW_API_KEY，设为空退回纯向量粗排 |
 | EMBEDDING_TIMEOUT / CHAT_TIMEOUT | 60 | 模型调用超时（秒） |
 | MAX_UPLOAD_MB | 20 | 单文件上传上限 |

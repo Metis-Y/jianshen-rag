@@ -1,5 +1,6 @@
 """集中配置：优先读项目根目录 .env（见 .env.example），其次系统环境变量。"""
 import os
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -20,9 +21,22 @@ EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
 CHAT_API_KEY = os.getenv("CHAT_API_KEY", SILICONFLOW_API_KEY)
 CHAT_BASE_URL = os.getenv("CHAT_BASE_URL", "https://api.siliconflow.cn/v1")
 CHAT_MODEL = os.getenv("CHAT_MODEL", "deepseek-ai/DeepSeek-V3")
-# 思考开关（推理系模型如小米 MiMo v2.6 系列：enabled/disabled，服务端默认思考）
-# 留空 = 不传该参数、走服务端默认；注意 MiMo 思考模式下 temperature 会被忽略
-CHAT_THINKING = os.getenv("CHAT_THINKING", "").strip()
+
+
+def chat_no_thinking() -> dict | None:
+    """为所有生成请求统一使用服务方支持的关思考参数。"""
+    provider = urlsplit(CHAT_BASE_URL).hostname
+    if provider in {
+        "api.siliconflow.cn", "api.siliconflow.com",
+        "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com",
+    }:
+        return {"enable_thinking": False}
+    if provider == "api.xiaomimimo.com":
+        return {"thinking": {"type": "disabled"}}
+    # 兼容其它 OpenAI 协议服务，避免发送它们可能拒绝的厂商参数。
+    return None
+
+
 # Agent 模式：on = 工具调用问答（模型自选工具），off = 固定管道（检索→聚合→生成）
 AGENT_MODE = os.getenv("AGENT_MODE", "on").strip().lower() != "off"
 # Agent 每轮/最终回答的最大输出 token 数（被截断时 finish_reason=length）
@@ -39,6 +53,7 @@ RERANK_MODEL = os.getenv("RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
 # 检索/切分 超参
 CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "500"))
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "80"))
+DENSE_RECALL_K = int(os.getenv("DENSE_RECALL_K", "10"))
 TOPK = int(os.getenv("TOPK", "5"))
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
 

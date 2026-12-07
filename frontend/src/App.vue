@@ -1,129 +1,103 @@
 <script setup>
-import { ref, onMounted, watch } from 'vue'
+import { shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import api from './api.js'
 
+const navigation = [
+  { name: 'home', label: '首页' },
+  { name: 'chat', label: '问答' },
+  { name: 'records', label: '记录' },
+  { name: 'documents', label: '资料' }
+]
+
 const route = useRoute()
 const router = useRouter()
-const username = ref('')
-
-// 拉取当前用户：顶部导航显示用户名；token 失效时清除并回登录页
-async function refreshUser() {
-  if (!localStorage.getItem('token')) {
-    username.value = ''
-    return
-  }
-  try {
-    const me = await api.get('/auth/me')
-    username.value = (me && me.username) || ''
-  } catch (e) {
-    // 错误信息已由拦截器 alert；token 无效时清掉并回登录页
-    localStorage.removeItem('token')
-    username.value = ''
-    if (route.path !== '/login') {
-      router.replace('/login')
-    }
-  }
-}
+const account = shallowRef(null)
 
 function logout() {
   localStorage.removeItem('token')
-  username.value = ''
-  router.replace('/login')
+  account.value = null
+  router.replace({ name: 'login' })
 }
 
-onMounted(refreshUser)
-watch(() => route.path, refreshUser)
+// 首页复用应用的账号查询。回到首页时也会读取刚修改的目标和忌口。
+watch(() => route.name, async (name, _, onCleanup) => {
+  if (!name || name === 'login' || !localStorage.getItem('token')) return
+
+  let current = true
+  onCleanup(() => { current = false })
+  try {
+    const user = await api.get('/auth/me')
+    if (current) account.value = user
+  } catch {
+    if (current) logout()
+  }
+}, { immediate: true })
 </script>
 
 <template>
-  <header v-if="username" class="nav">
-    <div class="nav-left">
-      <span class="nav-title">健身管家</span>
-      <nav class="nav-links">
-        <RouterLink to="/" :class="{ active: route.path === '/' }">首页</RouterLink>
-        <RouterLink to="/chat" :class="{ active: route.path === '/chat' }">
-          问答
-        </RouterLink>
-        <RouterLink
-          to="/documents"
-          :class="{ active: route.path === '/documents' }"
-        >
-          资料
-        </RouterLink>
-        <RouterLink
-          to="/records"
-          :class="{ active: route.path === '/records' }"
-        >
-          记录
-        </RouterLink>
-      </nav>
-    </div>
-    <div class="nav-right">
-      <span>{{ username }}</span>
-      <el-button size="small" class="logout-btn" @click="logout">退出</el-button>
-    </div>
-  </header>
-  <router-view />
+  <div class="app-shell">
+    <nav v-if="route.name && route.name !== 'login'" class="app-nav" aria-label="主导航">
+      <RouterLink
+        v-for="item in navigation"
+        :key="item.name"
+        :to="{ name: item.name }"
+        class="nav-item"
+      >
+        {{ item.label }}
+      </RouterLink>
+      <button class="nav-item logout" type="button" @click="logout">退出登录</button>
+    </nav>
+    <RouterView v-slot="{ Component }">
+      <component :is="Component" v-bind="route.name === 'home' ? { account } : {}" />
+    </RouterView>
+  </div>
 </template>
 
 <style scoped>
-.nav {
+.app-shell {
+  --app-gutter: clamp(14px, 3vw, 48px);
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  height: 56px;
-  padding: 0 24px;
-  background: #1f2937;
-  color: #fff;
+  min-height: 100vh;
+  min-height: 100dvh;
+  flex-direction: column;
 }
 
-.nav-left {
+.app-nav {
   display: flex;
+  min-height: 56px;
   align-items: center;
-  gap: 24px;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px var(--app-gutter);
+  background: #fff;
+  border-bottom: 1px solid #e0e6ef;
 }
 
-.nav-title {
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.nav-links {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-
-.nav-links a {
-  color: #9ca3af;
-  text-decoration: none;
+.nav-item {
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #475569;
+  font: inherit;
   font-size: 14px;
+  line-height: 20px;
+  text-decoration: none;
+  white-space: nowrap;
 }
 
-.nav-links a:hover {
-  color: #fff;
+.nav-item:hover,
+.router-link-exact-active {
+  background: #eaf2fc;
+  color: #194b81;
 }
 
-.nav-links a.active {
-  color: #fff;
+.router-link-exact-active {
   font-weight: 600;
 }
 
-.nav-right {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-
-.nav-right .el-button.logout-btn {
-  background: rgba(255, 255, 255, 0.15);
-  border: none;
-  color: #fff;
-}
-
-.nav-right .el-button.logout-btn:hover {
-  background: rgba(255, 255, 255, 0.25);
-  color: #fff;
+.logout {
+  cursor: pointer;
 }
 </style>

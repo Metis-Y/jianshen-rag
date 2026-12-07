@@ -72,22 +72,39 @@ class MetricIn(BaseModel):
 class DietItemIn(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    food_id: str = Field(alias="foodId", min_length=1, max_length=64)
+    item_id: int | None = Field(default=None, alias="itemId", gt=0)
+    food_id: str | None = Field(default=None, alias="foodId", min_length=1, max_length=64)
+    name: str | None = Field(default=None, max_length=100)
     grams: float = Field(gt=0, le=10000, allow_inf_nan=False)
+    kcal: float | None = Field(default=None, ge=0, le=90000, allow_inf_nan=False)
+    protein_g: float | None = Field(default=None, alias="proteinG", ge=0, le=10000, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def require_food(self) -> Self:
+        if self.food_id is None and not (self.name or "").strip():
+            raise ValueError("请填写食物名或选择食物库条目")
+        return self
 
 
 class DietPreviewIn(BaseModel):
     date: datetime.date
-    meal: str | None = Field(default=None, max_length=16)   # 早餐/午餐/晚餐（可选）
+    meal: str | None = Field(default=None, max_length=16)   # 前端必选餐次，接口允许旧客户端省略
     content: str = Field(min_length=1, max_length=2000)
 
 
 class DietIn(DietPreviewIn):
     model_config = ConfigDict(populate_by_name=True)
 
+    content: str = Field(default="", max_length=2000)
     avoid: list[str] | None = None   # 历史兼容字段，前端表单已不提交
     items: list[DietItemIn] | None = Field(default=None, max_length=20)
     request_id: UUID | None = Field(default=None, alias="requestId")
+
+    @model_validator(mode="after")
+    def require_diet_content(self) -> Self:
+        if not self.content.strip() and not self.items:
+            raise ValueError("请填写饮食描述或添加食物明细")
+        return self
 
 
 class StrengthGoalIn(BaseModel):

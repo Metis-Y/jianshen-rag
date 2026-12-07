@@ -11,7 +11,7 @@ body {
   color: #1f2937;
 }
 
-/* 居中页面容器（登录页 / 首页共用） */
+/* 登录页的居中容器 */
 .page-center {
   min-height: 100vh;
   display: flex;

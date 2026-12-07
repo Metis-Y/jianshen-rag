@@ -6,6 +6,7 @@ import api from '../api.js'
 const PAGE_SIZE = 20
 
 const uploadRef = ref(null)
+const uploadVisible = ref(false)
 const selectedFile = ref(null)
 const category = ref('')
 const uploading = ref(false)
@@ -69,7 +70,13 @@ function handleFileRemove() {
   selectedFile.value = null
 }
 
+function resetUpload() {
+  selectedFile.value = null
+  category.value = ''
+}
+
 async function upload() {
+  if (uploading.value) return
   if (!selectedFile.value) {
     ElMessage.warning('请先选择文件')
     return
@@ -86,13 +93,12 @@ async function upload() {
       ElMessage.error(data.failReason || '处理失败，请在列表中重试')
     } else if (data && data.dedup) {
       ElMessage.success('该文件已存在，秒传成功')
+    } else if (data && data.status === 'PROCESSING') {
+      ElMessage.success('文件已提交处理')
     } else {
       ElMessage.success('上传成功')
     }
-    selectedFile.value = null
-    if (uploadRef.value) {
-      uploadRef.value.clearFiles()
-    }
+    uploadVisible.value = false
     page.value = 1
     await fetchList()
   } catch (e) {
@@ -174,46 +180,12 @@ onMounted(fetchList)
 </script>
 
 <template>
-  <div class="page">
+  <main class="page">
     <el-card class="doc-card">
-      <h2>资料管理</h2>
-      <p class="hint" style="margin-bottom: 20px">
-        上传训练计划、饮食与营养资料等文档，处理后即可作为知识库问答的依据
-      </p>
-
-      <div class="upload-bar">
-        <el-upload
-          ref="uploadRef"
-          :auto-upload="false"
-          :limit="1"
-          :on-change="handleFileChange"
-          :on-remove="handleFileRemove"
-          :on-exceed="handleFileExceed"
-          :disabled="uploading"
-        >
-          <el-button :disabled="uploading">选择文件</el-button>
-        </el-upload>
-        <el-select
-          v-model="category"
-          placeholder="分类（可选）"
-          clearable
-          style="width: 150px"
-          :disabled="uploading"
-        >
-          <el-option label="训练计划" value="plan" />
-          <el-option label="营养资料" value="diet" />
-          <el-option label="其他" value="other" />
-        </el-select>
-        <el-button
-          type="primary"
-          :disabled="!selectedFile"
-          :loading="uploading"
-          @click="upload"
-        >
-          {{ uploading ? '上传中…' : '上传' }}
-        </el-button>
+      <div class="documents-header">
+        <h1>资料管理</h1>
+        <el-button type="primary" @click="uploadVisible = true">上传资料</el-button>
       </div>
-      <p v-if="uploading" class="hint" style="margin-top: 8px">处理中…</p>
 
       <el-table
         v-loading="loading"
@@ -224,19 +196,19 @@ onMounted(fetchList)
         <el-table-column
           prop="filename"
           label="文件名"
-          min-width="220"
+          min-width="170"
           show-overflow-tooltip
         />
-        <el-table-column label="分类" width="110">
-          <template #default="{ row }">
-            {{ categoryMap[row.category] || '未分类' }}
-          </template>
-        </el-table-column>
-        <el-table-column label="状态" width="100">
+        <el-table-column label="状态" width="90">
           <template #default="{ row }">
             <el-tag :type="statusTagType(row.status)">
               {{ statusMap[row.status] || row.status }}
             </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="分类" width="110">
+          <template #default="{ row }">
+            {{ categoryMap[row.category] || '未分类' }}
           </template>
         </el-table-column>
         <el-table-column label="分块数" width="90">
@@ -285,7 +257,45 @@ onMounted(fetchList)
       />
     </el-card>
 
-    <el-dialog v-model="detailVisible" title="文档详情" width="480px">
+    <el-dialog
+      v-model="uploadVisible"
+      title="上传资料"
+      width="min(480px, 94vw)"
+      destroy-on-close
+      :close-on-click-modal="false"
+      :close-on-press-escape="!uploading"
+      :show-close="!uploading"
+      @close="resetUpload"
+    >
+      <el-form label-position="top" :disabled="uploading" @submit.prevent>
+        <el-form-item label="资料文件" required>
+          <el-upload
+            ref="uploadRef"
+            :auto-upload="false"
+            :limit="1"
+            :on-change="handleFileChange"
+            :on-remove="handleFileRemove"
+            :on-exceed="handleFileExceed"
+            :disabled="uploading"
+          >
+            <el-button>选择文件</el-button>
+          </el-upload>
+        </el-form-item>
+        <el-form-item label="分类（可选）">
+          <el-select v-model="category" placeholder="选择分类" clearable>
+            <el-option v-for="(label, value) in categoryMap" :key="value" :label="label" :value="value" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button :disabled="uploading" @click="uploadVisible = false">取消</el-button>
+        <el-button type="primary" :disabled="!selectedFile" :loading="uploading" @click="upload">
+          {{ uploading ? '上传并处理…' : '开始上传' }}
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="detailVisible" title="文档详情" width="min(480px, 94vw)">
       <div v-loading="detailLoading" style="min-height: 80px">
         <el-descriptions v-if="detail" :column="1" border>
           <el-descriptions-item label="文件名">
@@ -317,32 +327,27 @@ onMounted(fetchList)
         </el-descriptions>
       </div>
     </el-dialog>
-  </div>
+  </main>
 </template>
 
 <style scoped>
 .page {
-  padding: 24px;
-  display: flex;
-  justify-content: center;
+  padding: 24px var(--app-gutter);
 }
 
 .doc-card {
-  width: 100%;
-  max-width: 960px;
+  --el-card-padding: clamp(12px, 2vw, 20px);
 }
 
-h2 {
-  margin-bottom: 8px;
-  font-size: 18px;
-  color: #1f2937;
+.documents-header h1 {
+  font-size: 22px;
 }
 
-.upload-bar {
+.documents-header {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 12px;
-  flex-wrap: wrap;
 }
 
 .doc-table {
@@ -357,5 +362,6 @@ h2 {
 .doc-pager {
   margin-top: 16px;
   justify-content: center;
+  flex-wrap: wrap;
 }
 </style>

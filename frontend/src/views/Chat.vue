@@ -15,6 +15,7 @@ const convsPage = ref(1)
 const convsTotal = ref(0)
 const convsLoading = ref(false)
 const convList = ref(null)
+const historyExpanded = ref(false)
 const hasMoreConvs = computed(() => convs.value.length < convsTotal.value)
 // 会话键 → 消息数组（'new' 表示尚未落库的新对话）：
 // 切会话不依赖服务器重载，进行中的问答在流结束前也能在原会话看到
@@ -91,6 +92,7 @@ function onConvScroll() {
 }
 
 async function openConversation(conv) {
+  historyExpanded.value = false
   activeKey.value = conv.id
   if (cache.has(conv.id)) {
     scrollToBottom()
@@ -107,6 +109,7 @@ async function openConversation(conv) {
 }
 
 function newChat() {
+  historyExpanded.value = false
   activeKey.value = 'new'
   if (!cache.has('new')) cache.set('new', [])
 }
@@ -356,24 +359,39 @@ onMounted(async () => {
   <div class="chat-page">
     <div class="chat-layout">
       <!-- 左侧：历史会话（可滚动） + 底部固定新对话入口 -->
-      <aside class="conv-side">
+      <aside class="conv-side" :class="{ 'history-expanded': historyExpanded }" aria-label="历史对话">
         <div class="conv-header">历史对话</div>
-        <div ref="convList" class="conv-list" @scroll="onConvScroll">
+        <button
+          class="history-toggle"
+          type="button"
+          :aria-expanded="historyExpanded"
+          aria-controls="chat-history"
+          @click="historyExpanded = !historyExpanded"
+        >
+          {{ historyExpanded ? '收起历史' : '历史对话' }}
+        </button>
+        <div id="chat-history" ref="convList" class="conv-list" @scroll="onConvScroll">
           <div v-if="!convs.length" class="conv-empty">暂无历史会话</div>
           <div
             v-for="conv in convs"
             :key="conv.id"
             class="conv-item"
             :class="{ active: conv.id === activeKey }"
-            @click="openConversation(conv)"
           >
-            <span class="conv-title">{{ conv.title }}</span>
+            <button
+              class="conv-title"
+              type="button"
+              :aria-current="conv.id === activeKey ? 'true' : undefined"
+              @click="openConversation(conv)"
+            >
+              {{ conv.title }}
+            </button>
             <el-button
               link
               type="danger"
               size="small"
               class="conv-del"
-              @click.stop="removeConversation(conv)"
+              @click="removeConversation(conv)"
             >
               删除
             </el-button>
@@ -527,29 +545,33 @@ onMounted(async () => {
 
 <style scoped>
 .chat-page {
-  padding: 24px;
-  display: flex;
-  justify-content: center;
+  --chat-padding-block: 16px;
+  padding: var(--chat-padding-block) var(--app-gutter);
 }
 
 .chat-layout {
-  width: 100%;
-  max-width: 1080px;
-  display: flex;
+  display: grid;
+  grid-template-columns: clamp(190px, 22vw, 272px) minmax(0, 1fr);
   gap: 16px;
-  height: calc(100vh - 80px);
+  min-height: 460px;
+  height: calc(100vh - 56px - 2 * var(--chat-padding-block));
+  height: calc(100dvh - 56px - 2 * var(--chat-padding-block));
 }
 
 /* 左侧会话列表 */
 .conv-side {
-  width: 240px;
-  flex-shrink: 0;
+  min-width: 0;
+  min-height: 0;
   background: #fff;
   border: 1px solid #e5e7eb;
   border-radius: 8px;
   padding: 12px;
   display: flex;
   flex-direction: column;
+}
+
+.history-toggle {
+  display: none;
 }
 
 .conv-header {
@@ -584,7 +606,7 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 8px;
+  padding: 0 8px;
   border-radius: 6px;
   cursor: pointer;
   font-size: 14px;
@@ -602,17 +624,26 @@ onMounted(async () => {
 
 .conv-title {
   flex: 1;
+  min-width: 0;
+  border: 0;
+  padding: 10px 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .conv-del {
-  visibility: hidden;
+  opacity: 0;
 }
 
-.conv-item:hover .conv-del {
-  visibility: visible;
+.conv-item:hover .conv-del,
+.conv-item:focus-within .conv-del {
+  opacity: 1;
 }
 
 /* 底部固定的新对话入口 */
@@ -625,7 +656,8 @@ onMounted(async () => {
 
 /* 右侧对话主体 */
 .chat-main {
-  flex: 1;
+  min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   background: #fff;
@@ -636,6 +668,7 @@ onMounted(async () => {
 
 .chat-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 20px;
 }
@@ -675,6 +708,7 @@ onMounted(async () => {
   border-radius: 10px;
   font-size: 14px;
   line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 .msg-row.user .bubble {
@@ -747,10 +781,11 @@ onMounted(async () => {
   align-items: center;
   gap: 10px;
   margin-bottom: 8px;
+  flex-wrap: wrap;
 }
 
 .scope-select {
-  width: 260px;
+  width: min(260px, 100%);
 }
 
 .scope-hint {
@@ -773,5 +808,78 @@ onMounted(async () => {
 .hint {
   font-size: 13px;
   color: #9ca3af;
+}
+
+@media (max-width: 720px) {
+  .chat-page {
+    --chat-padding-block: 10px;
+  }
+
+  .chat-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .conv-side {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 8px;
+    padding: 8px;
+  }
+
+  .conv-header,
+  .conv-list {
+    display: none;
+  }
+
+  .history-toggle {
+    display: block;
+    justify-self: start;
+    min-height: 32px;
+    border: 0;
+    border-radius: 6px;
+    padding: 4px 8px;
+    background: #edf3fa;
+    color: #194b81;
+    font: inherit;
+    font-size: 14px;
+    cursor: pointer;
+  }
+
+  .history-expanded .conv-list {
+    display: block;
+    grid-column: 1 / -1;
+    grid-row: 2;
+    max-height: min(26dvh, 220px);
+  }
+
+  .new-chat-btn {
+    width: auto;
+    margin: 0;
+  }
+
+  .conv-del {
+    opacity: 1;
+  }
+
+  .chat-body,
+  .chat-input {
+    padding: 12px;
+  }
+
+  .chat-welcome {
+    margin-top: 18px;
+  }
+
+  .send-btn {
+    min-width: 0;
+    padding-inline: 10px;
+  }
+
+  .bubble {
+    max-width: 92%;
+  }
 }
 </style>

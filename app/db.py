@@ -125,12 +125,16 @@ class DietLogItem(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     diet_log_id: Mapped[int] = mapped_column(ForeignKey("diet_log.id", ondelete="CASCADE"), index=True)
-    food_id: Mapped[str] = mapped_column(String(64))
+    food_id: Mapped[str | None] = mapped_column(String(64))
     food_name: Mapped[str] = mapped_column(String(100))
     grams: Mapped[float]
-    kcal_per_100g: Mapped[float]
-    protein_per_100g: Mapped[float]
-    source: Mapped[str] = mapped_column(String(500))
+    kcal_per_100g: Mapped[float | None]
+    protein_per_100g: Mapped[float | None]
+    source: Mapped[str | None] = mapped_column(String(500))
+    # 这两列表示用户实际吃的这一份。NULL 表示未估算或用户主动清空。
+    kcal: Mapped[float | None]
+    protein_g: Mapped[float | None]
+    nutrition_source: Mapped[str | None] = mapped_column(String(16))  # catalog / ai / manual
     diet: Mapped[DietLog] = relationship(back_populates="items")
 
 

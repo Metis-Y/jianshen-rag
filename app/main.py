@@ -11,6 +11,7 @@ from sqlalchemy import update
 
 from app import resp
 from app.db import Base, Document, SessionLocal, engine
+from app.diet_migration import migrate_diet_items
 from app.services import nutrition, tracing
 from app.routers import (
     auth,
@@ -43,6 +44,7 @@ def _sweep_deleted_in_background() -> None:
 async def lifespan(_: FastAPI):
     # 一期简化：启动时建表。多实例/迁移需求出现后再引入 Alembic
     Base.metadata.create_all(bind=engine)
+    migrate_diet_items(engine)
     with SessionLocal() as db:
         nutrition.seed_catalog(db)
     # MLflow Tracing：绑定 mlflow.db、开 tracing、autolog 抓 LLM 调用

@@ -182,28 +182,28 @@ Query：`page, size, category?`
 ### POST /diets —— 记一餐饮食
 
 入参：`{ "date": "2026-11-02", "meal": "午餐", "content": "鸡胸肉+糙米+西兰花" }`
-（meal 可选：早餐/午餐/晚餐，分餐分别提交；avoid 为历史兼容字段，表单已不再提交——忌口只走偏好长期忌口）
+前端记录饮食时在早餐、午餐、晚餐、夜宵中选一项。接口接受省略 `meal` 的旧请求。`avoid` 为历史兼容字段，长期忌口通过偏好接口保存。
 
-可以附上 `items: [{ "foodId": "usda-171477", "grams": 150 }]` 保存用户确认过的营养明细。
-后端按食物 ID 查询每 100 克数值，计算后保存原始数值和来源。`requestId` 为预览回传的 UUID，同一用户以同一 UUID 重试相同内容时返回原记录，内容不一致或原记录已删除时返回 409。
+可以附上 `items: [{ "foodId": "usda-171477", "grams": 150 }]`，也可以只填写食物名和克数，例如 `{"name":"自制拌面","grams":180}`。`grams` 为食用时的可食重量，烹调过的食物填熟重。新明细使用生原料条目时返回 400。只传明细时，后端生成饮食文字摘要。
+公共库有唯一匹配时按每 100 克的营养值计算；库外食物由模型尝试估算。模型不可用、超时或缺少估算值时，对应字段留空，饮食仍然保存。`requestId` 为预览回传的 UUID，同一用户以同一 UUID 重试相同内容时返回原记录，内容不一致或原记录已删除时返回 409。
 
-返回 `data: { "id": 3, "nutrition": { "kcal": 247.5, "proteinG": 46.53 } }`。纯文字记录的 `nutrition` 为 `null`。
+返回 `data: { "id": 3, "nutrition": { "kcal": 247.5, "proteinG": 46.53 }, "itemsMissingNutrition": 0 }`。只有已知值参与合计，两个营养值都缺失时 `nutrition` 为 `null`。
 
 ### GET /diets/foods —— 查询食物库
 
-返回 `data.foods`，包含 `id`、`name`、`aliases`、`kcalPer100g`、`proteinPer100g`、`source`。应用启动时从 `material/food_catalog.json` 增量导入，以 `id` 更新已有食物。历史饮食明细保留保存时的营养值和来源。
+返回可用于新记录的 `data.foods`，包含 `id`、`name`、`aliases`、`kcalPer100g`、`proteinPer100g`、`source`。应用启动时从 `material/food_catalog.json` 增量导入，以 `id` 更新已有食物。标记为 `raw_ingredient` 的生原料条目仅用于兼容历史数据。历史饮食明细保留保存时的营养值和来源。
 
 ### POST /diets/preview —— 识别并预览饮食
 
-提交 `{ "date": "2026-11-02", "content": "午饭吃了150克熟鸡胸肉和100克米饭" }`，可选 `meal`。返回用于确认的 `requestId`、`date`、`meal`、`content`、`items` 和 `nutrition`。每项含 `name`、`portion`（原文份量）、`grams`、`foodId`、`candidates`。食物需确认或原文份量无法换算时，对应的 `foodId` 或 `grams` 为 `null`，整餐 `nutrition` 也为 `null`。此接口只预览，调用 `POST /diets` 后才生成记录。
+提交 `{ "date": "2026-11-02", "content": "午饭吃了150克熟鸡胸肉和100克米饭" }`，可选 `meal`。返回用于确认的 `requestId`、`date`、`meal`、`content`、`items` 和 `nutrition`。每项含 `name`、`portion`（原文份量）、`grams`、`foodId`、`candidates`，识别到生重时附 `rawWeight: true` 且 `grams` 为 `null`，由用户补填熟重。食物需确认或原文份量无法换算时，对应的 `foodId` 或 `grams` 为 `null`，整餐 `nutrition` 也为 `null`。此接口只预览，调用 `POST /diets` 后才生成记录。
 
 ### GET /diets?from=&to=
 
-`data.records` 每条含 `id`、`date`、`meal`、`content`、`avoid`、`items`、`nutrition`。`items` 展示食物条目、克数、来源、每 100 克及实际份量的营养值。`data.nutritionByDate` 按天返回营养合计、已计算和仅文字的记录数。
+`data.records` 每条含 `id`、`date`、`meal`、`content`、`avoid`、`items`、`nutrition` 和 `itemsMissingNutrition`。明细含 `itemId`、食物名、克数、实际份量的 `kcal` 和 `proteinG`。来源为 `catalog`（公共库）、`ai`（模型估算）、`manual`（用户填写）或 `null`。`data.nutritionByDate` 按天返回营养合计、已计算和未计算的记录数，以及待补的食物项数。
 
 ### PUT /diets/{id} —— 编辑一条饮食记录
 
-提交饮食日期、餐次和内容，返回更新后的记录。省略 `items` 时保留现有营养明细，传空数组可清除明细，传入新明细则重新计算。
+提交饮食日期、餐次和内容，返回更新后的记录。省略 `items` 时保留现有营养明细，传空数组可清除明细。编辑已有明细时，传该项的 `itemId` 和食物、克数，并在需要时附上本次份量的 `kcal` 或 `proteinG`。省略的营养字段保留；显式传 `null` 清空对应字段。更改食物或克数时，新明细重新查库或估算，用户显式提交的值优先。
 省略兼容字段 `avoid` 时保留原值。仅限本人，记录不存在返回 404，他人记录返回 403。
 
 ### DELETE /diets/{id} —— 删除一条饮食记录
@@ -220,7 +220,7 @@ Query：`page, size, category?`
 { "question": "我最近一周训练进步了吗？", "conversationId": 2, "documentIds": [7] }
 ```
 
-- `conversationId` 可选：不传新建会话，响应 done 事件里回传
+- `conversationId` 可选。不传时新建会话，响应 done 事件里回传。
 - `documentIds` 可选：限定检索范围；不传则检索本人文档 + 公共知识库
 
 响应 `text/event-stream`，事件序列：
@@ -243,17 +243,16 @@ data: {"conversationId":2,"messageId":9}
 | --- | --- | --- |
 | citations | 首个 token 前 | 引用数组 `[{idx, docTitle, source, text(前80字)}]` |
 | diet_preview | Agent 生成饮食营养草稿后 | 与 `POST /diets/preview` 的 `data` 相同，前端打开卡片供用户确认 |
-| message | 逐 token | `{delta}` |
+| message | 固定管道逐 token，Agent 在流程结束时返回正文 | `{delta}` |
 | done | 结束 | `{conversationId, messageId}` |
 | error | 上游失败 | `{message}` |
 
-后端每次提问都**先检索 topK 文档块**、再聚合 SQLite 真实数据（训练量/体重/睡眠/酸痛/目标进度/近期饮食），
-分别作为【资料】块与【我的数据】块拼进 Prompt；用哪个来源、以及"记录不足/没有相关内容"等
-退化话术，均由模型按系统提示词自行判断，禁止编造。
+固定管道（`AGENT_MODE=off`）用本轮问题检索 topK 文档块，并聚合 SQLite 真实数据，拼装本轮的【资料】和【我的数据】。
 
-另有工具调用模式（`AGENT_MODE=on`）：先固定检索与聚合，模型可以选择记录工具或直接回答。
+工具调用模式（`AGENT_MODE=on`）由 LangGraph 组织，读取本人当前会话的近期历史，最多 6 轮、合计 6000 字符，
+并注入最新的业务记录。需要知识或引用时，模型可调用 `search_knowledge`，每轮最多执行 2 次检索，范围仍由请求中的 `documentIds` 和账号权限决定。
 `preview_diet` 生成待确认的饮食营养草稿，纯文字饮食可通过 `log_diet` 直接记录。
-`AGENT_MODE=off` 走固定管道。
+如果写入已经成功、后续模型调用失败，Agent 直接返回工具回执。
 
 ## 6. 会话与反馈
 

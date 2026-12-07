@@ -1,22 +1,22 @@
-"""Agent 写工具注册中心：把自然语言落到真实记录（训练/体征/饮食/偏好）。
+"""Agent 工具注册中心：检索资料、保存记录与更新偏好。
 
 新增一个工具只需两步：
 1. 在 TOOL_SCHEMAS 登记 function 定义（模型看到的）；
-2. 在 _EXECUTORS 登记执行函数（签名 user, db, args -> dict）。
+2. 登记参数模型和执行函数。写工具登记到 _WRITE_TOOLS，支持在同一请求内复用回执。
 
-执行函数统一返回 {"data": {"message": "..."}} 或 {"error": "..."}。检索与聚合不再作为
-工具暴露给模型——它们由 agent 循环固定调用（见 agent.py），保证「读固定、只选写或答」。
+执行函数统一返回 {"data": {"message": "..."}} 或 {"error": "..."}。
+检索结果还会携带原始切片，由 Agent 为本轮引用编号。
 """
 import logging
 from datetime import date
 
 from fastapi import HTTPException
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.db import Preference
 from app.repositories import records, users
 from app.schemas import DietIn, DietPreviewIn, MetricIn, WorkoutIn
-from app.services import nutrition, records as record_service
+from app.services import index, nutrition, records as record_service
 
 log = logging.getLogger("app")
 
@@ -35,7 +35,22 @@ class SetGoalArgs(BaseModel):
     strength_goals: list[StrengthGoalIn] | None = None
 
 
+class KnowledgeSearchArgs(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    query: str = Field(min_length=1, max_length=400, description="包含完整主题、可独立检索的查询")
+
+
 TOOL_SCHEMAS: list[dict] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_knowledge",
+            "description": "检索本人资料和公共健身知识库，回答训练原理、方法、计划或要求引用资料的问题。"
+                           "追问时把主题和指代补进查询，检索范围由应用控制。",
+            "parameters": KnowledgeSearchArgs.model_json_schema(),
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -86,12 +101,12 @@ TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "log_diet",
-            "description": "记录一餐饮食。date 用 YYYY-MM-DD，省略记今天；meal 为 早餐/午餐/晚餐（可选）。",
+            "description": "记录一餐饮食。date 用 YYYY-MM-DD，省略记今天；meal 为 早餐/午餐/晚餐/夜宵（可选）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "date": {"type": "string", "description": "日期 YYYY-MM-DD，省略=今天"},
-                    "meal": {"type": "string", "description": "早餐/午餐/晚餐，可选"},
+                    "meal": {"type": "string", "description": "早餐/午餐/晚餐/夜宵，可选；宵夜写成夜宵"},
                     "content": {"type": "string", "description": "吃了什么"},
                 },
                 "required": ["content"],
@@ -107,7 +122,7 @@ TOOL_SCHEMAS: list[dict] = [
                 "type": "object",
                 "properties": {
                     "date": {"type": "string", "description": "饮食日期 YYYY-MM-DD，省略=今天"},
-                    "meal": {"type": "string", "description": "餐次，如 早餐/午餐/晚餐/加餐，可选"},
+                    "meal": {"type": "string", "description": "餐次，如 早餐/午餐/晚餐/夜宵，可选；宵夜写成夜宵"},
                     "content": {"type": "string", "description": "逐字保留用户的食物描述、份量、生熟和做法"},
                 },
                 "required": ["content"],
@@ -144,20 +159,29 @@ TOOL_SCHEMAS: list[dict] = [
 ]
 
 
-def _with_record_date(args: dict) -> dict:
-    return {**args, "date": args.get("date") or date.today()}
+def _with_record_date(args: dict, today: date | None) -> dict:
+    """给省略日期的工具请求补上今天，沿用用户明确填写的日期。"""
+    return {**args, "date": args.get("date") or today or date.today()}
 
 
-def _log_workout(user, db, args: dict, document_ids=None) -> dict:
-    body = WorkoutIn.model_validate(_with_record_date(args))
+def _search_knowledge(user, db, body: KnowledgeSearchArgs, document_ids=None) -> dict:
+    """返回用户有权访问的资料切片。"""
+    # 范围取自已认证请求，模型只能提供检索词。
+    chunks = index.retrieve(user.id, body.query, document_ids=document_ids)
+    return {"data": {"message": f"检索到 {len(chunks)} 条资料片段", "chunks": chunks}}
+
+
+def _log_workout(user, db, body: WorkoutIn, document_ids=None) -> dict:
+    """保存一笔训练，并返回包含训练量的确认消息。"""
+    # 聊天和记录页复用同一个训练保存服务。
     row = record_service.save_workout(db, user.id, body)
     volume = records.exercise_volume(row.exercises)
     message = f"已记录 {row.date.isoformat()} 训练（{len(row.exercises)} 个动作，训练量 {volume}kg）"
     return {"data": {"message": message}}
 
 
-def _log_metric(user, db, args: dict, document_ids=None) -> dict:
-    body = MetricIn.model_validate(_with_record_date(args))
+def _log_metric(user, db, body: MetricIn, document_ids=None) -> dict:
+    """保存体征，并在确认消息里列出实际写入的指标。"""
     row = record_service.save_metric(db, user.id, body)
     parts = []
     if row.weight is not None:
@@ -171,28 +195,27 @@ def _log_metric(user, db, args: dict, document_ids=None) -> dict:
     return {"data": {"message": f"已记录 {row.date.isoformat()} 体征：" + "、".join(parts)}}
 
 
-def _log_diet(user, db, args: dict, document_ids=None) -> dict:
-    plain = DietPreviewIn.model_validate(_with_record_date(args))
+def _log_diet(user, db, plain: DietPreviewIn, document_ids=None) -> dict:
+    """保存纯文字饮食，返回日期、餐次和记录摘要。"""
+    # 转成饮食保存服务使用的入参，文字内容也走统一写入路径。
     body = DietIn.model_validate(plain.model_dump())
     row = record_service.save_diet(db, user.id, body)
     meal_txt = f"（{row.meal}）" if row.meal else ""
     return {"data": {"message": f"已记录 {row.date.isoformat()}{meal_txt} 饮食：{row.content[:60]}"}}
 
 
-def _preview_diet(user, db, args: dict, document_ids=None) -> dict:
-    body = DietPreviewIn.model_validate(_with_record_date(args))
+def _preview_diet(user, db, body: DietPreviewIn, document_ids=None) -> dict:
+    """生成需要用户确认的饮食草稿。"""
     try:
+        # 复用饮食表单的营养预览服务，返回确认卡所需的数据。
         draft = nutrition.preview_meal(db, body)
     except HTTPException as exc:
         return {"error": str(exc.detail)}
     return {"data": {"message": "已生成营养预览，请打开卡片确认食物和份量。", "dietPreview": draft}}
 
 
-def _set_goal(user, db, args: dict, document_ids=None) -> dict:
-    try:
-        p = SetGoalArgs.model_validate(args or {})
-    except Exception as e:
-        return {"error": f"参数错误：{e}"}
+def _set_goal(user, db, p: SetGoalArgs, document_ids=None) -> dict:
+    """按本轮提供的字段更新用户目标与偏好。"""
     pref = users.get_preference(db, user.id)
     if pref is None:
         pref = Preference(user_id=user.id)
@@ -204,6 +227,7 @@ def _set_goal(user, db, args: dict, document_ids=None) -> dict:
     if p.allergies is not None:
         pref.allergies = p.allergies
         changed.append("忌口")
+    # 从已有目标开始合并，保留本轮未提供的目标项。
     targets = dict(pref.targets or {})
     if p.target_weight is not None:
         targets["weight"] = p.target_weight
@@ -218,21 +242,45 @@ def _set_goal(user, db, args: dict, document_ids=None) -> dict:
     return {"data": {"message": "已更新偏好：" + "、".join(changed)}}
 
 
+_WRITE_TOOLS = {
+    "log_workout": (WorkoutIn, _log_workout),
+    "log_metric": (MetricIn, _log_metric),
+    "log_diet": (DietPreviewIn, _log_diet),
+    "set_goal": (SetGoalArgs, _set_goal),
+}
+
 _EXECUTORS = {
-    "log_workout": _log_workout,
-    "log_metric": _log_metric,
-    "log_diet": _log_diet,
-    "preview_diet": _preview_diet,
-    "set_goal": _set_goal,
+    **_WRITE_TOOLS,
+    "search_knowledge": (KnowledgeSearchArgs, _search_knowledge),
+    "preview_diet": (DietPreviewIn, _preview_diet),
 }
 
 
-def execute(user, db, name: str, args: dict, document_ids: list[int] | None = None) -> dict:
-    """统一执行入口：按名查表 → 校验并执行 → 异常兜底回填 error。"""
-    if name not in _EXECUTORS:
+def execute(
+    user, db, name: str, args: dict, document_ids: list[int] | None = None, *,
+    today: date | None = None, write_receipts: dict[str, str] | None = None,
+) -> dict:
+    """校验并执行工具。可在当前请求内复用相同写入的成功回执。"""
+    entry = _EXECUTORS.get(name)
+    if entry is None:
         return {"error": f"未知工具：{name}"}
+    schema, handler = entry
     try:
-        return _EXECUTORS[name](user, db, args or {}, document_ids)
+        values = args or {}
+        if "date" in schema.model_fields:
+            values = _with_record_date(values, today)
+        body = schema.model_validate(values)
+
+        if write_receipts is None or name not in _WRITE_TOOLS:
+            return handler(user, db, body, document_ids)
+
+        key = f"{name}:{body.model_dump_json()}"
+        if key in write_receipts:
+            return {"data": {"message": write_receipts[key]}}
+        result = handler(user, db, body, document_ids)
+        if result.get("data"):
+            write_receipts[key] = result["data"]["message"]
+        return result
     except ValidationError as exc:
         return {"error": f"参数错误：{exc}"}
     except Exception:

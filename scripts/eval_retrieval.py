@@ -208,7 +208,7 @@ def main() -> None:
         from scripts import eval_tracking
 
         eval_tracking.init_tracking()
-        recall_k = max(TOPK * 4, 16)
+        recall_k = index.dense_recall_limit(TOPK)
         eval_tracking.log_run(
             run_name=f"retrieval-{dt.datetime.now().strftime('%H%M%S')}",
             params={

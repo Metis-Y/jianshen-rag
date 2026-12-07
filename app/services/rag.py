@@ -70,7 +70,7 @@ def _guard_answer(question: str, answer: str) -> dict | None:
             ],
             stream=False,
             temperature=0,
-            extra_body={"thinking": {"type": "disabled"}},
+            extra_body=config.chat_no_thinking(),
         )
         text = (resp.choices[0].message.content or "").strip()
         # 模型偶尔会包一层 ```json … ``` 或前后加字，这里只取最外层花括号
@@ -97,11 +97,11 @@ def sse(event: str, data: dict | list) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def _materials_block(chunks: list[dict]) -> str:
+def _materials_block(chunks: list[dict], start: int = 1) -> str:
     """【资料】块：按检索顺序编号 [1][2]…，含 doc_title/source/text。"""
     parts = ["【资料】"]
-    # 编号从 1 开始，与系统提示词要求的 [1][2] 引用标注一一对应
-    for i, c in enumerate(chunks, start=1):
+    # Agent 多次检索时从已有引用继续编号。
+    for i, c in enumerate(chunks, start=start):
         src = f"（{c['source']}）" if c.get("source") else ""
         parts.append(f"[{i}]《{c['doc_title']}》{src}\n{c['text']}")
     return "\n\n".join(parts)
@@ -237,6 +237,17 @@ def _persist(
     return conv_id, msg_id
 
 
+def _chat_prompt(question: str, chunks: list[dict], snapshot: dict) -> str:
+    """把本轮资料、个人数据和问题拼成发送给模型的正文。"""
+    blocks = []
+    if chunks:
+        blocks.append(_materials_block(chunks))
+    my_data = _my_data_block(snapshot)
+    if my_data:
+        blocks.append(f"【我的数据】\n{my_data}")
+    return "\n\n".join(blocks + [f"问题：{question}"])
+
+
 def answer_stream(
     user: User,
     question: str,
@@ -302,20 +313,10 @@ def answer_stream(
         # citations 必须先于首个 message 发出，前端才能先建引用、再逐字填充回答
         yield sse("citations", citations)
 
-        # 4) Prompt 双块组装
-        # 双块组装：有资料命中才加【资料】块，有用户数据才加【我的数据】块，最后附问题
-        blocks: list[str] = []
-        if chunks:
-            blocks.append(_materials_block(chunks))
-        my_data = _my_data_block(snap)
-        if my_data:  # 有数据 → 附结构化数字
-            blocks.append(f"【我的数据】\n{my_data}")
-        # 块间空行分隔、问题固定放最后，避免长资料把问题淹没
-        prompt = "\n\n".join(blocks + [f"问题：{question}"])
-        # 标准 Chat Completions 结构：system 定规则，user 携带资料/数据/问题
+        # 4) 固定管道只向模型发送本轮资料、记录和问题。
         messages = [
             {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
+            {"role": "user", "content": _chat_prompt(question, chunks, snap)},
         ]
 
         # 5) 模型流式输出 → 逐 token 发 message 事件
@@ -337,8 +338,7 @@ def answer_stream(
                 messages=messages,
                 stream=True,
                 stream_options={"include_usage": True},
-                # 思考开关（MiMo v2.6 用 thinking.type）：配置了 CHAT_THINKING 才透传，留空=服务端默认
-                extra_body={"thinking": {"type": config.CHAT_THINKING}} if config.CHAT_THINKING else None,
+                extra_body=config.chat_no_thinking(),
             )
         # 建连/鉴权/模型名错误在此兜底；此时还没推正文，可安全用 error 收尾
         except Exception:

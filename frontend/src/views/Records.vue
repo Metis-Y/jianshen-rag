@@ -2,7 +2,8 @@
 import { ref, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../api.js'
-import DietNutritionDialog from '../components/DietNutritionDialog.vue'
+import DietNutritionForm from '../components/DietNutritionForm.vue'
+import { mealLabel } from '../meal.js'
 
 // ---------- 日期工具 ----------
 function fmtDate(d) {
@@ -257,47 +258,31 @@ async function removeMetric(row) {
   }
 }
 
-// ---------- 饮食（三餐可选） ----------
-const dietForm = ref(null)
-const editingDiet = ref(null)
+// ---------- 饮食 ----------
 const dietDate = ref(todayStr())
-const mealInputs = ref({ breakfast: '', lunch: '', dinner: '' })
-const dietSubmitting = ref(false)
 const dietLoading = ref(false)
 const dietRecords = ref([])
 const nutritionDays = ref([])
-const nutritionDialog = ref(false)
+const dietEditor = ref(null)
+const dietFormBusy = ref(false)
 const nutritionDraft = ref(null)
 const selectedDayNutrition = computed(() => nutritionDays.value.find((entry) => entry.date === dietDate.value))
+const nutritionSourceLabels = { catalog: '食物库', ai: 'AI 估算', manual: '手动填写' }
 
-const MEAL_LABELS = { breakfast: '早餐', lunch: '午餐', dinner: '晚餐' }
-
-function mealLabel(meal) {
-  return MEAL_LABELS[meal] || meal || '—'
+function nutritionLabel(values) {
+  if (values?.kcal == null && values?.proteinG == null) return '待补'
+  return `${values.kcal ?? '—'} 千卡 · 蛋白质 ${values.proteinG ?? '—'} 克`
 }
 
 function editDiet(row) {
-  if (row.items?.length) {
-    openNutrition(row)
-    return
-  }
-  editingDiet.value = { id: row.id, meal: row.meal ?? '', content: row.content }
   dietDate.value = row.date
-  scrollToForm(dietForm)
-}
-
-function cancelDietEdit() {
-  editingDiet.value = null
-  dietDate.value = todayStr()
-}
-
-function openNutrition(row = null) {
   nutritionDraft.value = row
-  nutritionDialog.value = true
+  dietEditor.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
 async function nutritionSaved(result) {
-  if (editingDiet.value?.id === result.id) cancelDietEdit()
+  dietDate.value = result.date
+  nutritionDraft.value = null
   await fetchDiets()
 }
 
@@ -316,66 +301,11 @@ async function fetchDiets() {
   }
 }
 
-async function submitDiet() {
-  if (!dietDate.value) {
-    ElMessage.warning('请选择日期')
-    return
-  }
-  if (editingDiet.value) {
-    await updateDiet()
-    return
-  }
-  // 三餐均可选填：空的餐次不提交
-  const meals = Object.entries(mealInputs.value)
-    .map(([meal, content]) => ({ meal: MEAL_LABELS[meal] || meal, content: String(content || '').trim() }))
-    .filter((m) => m.content)
-  if (!meals.length) {
-    ElMessage.warning('请至少填写一餐')
-    return
-  }
-  dietSubmitting.value = true
-  try {
-    for (const m of meals) {
-      await api.post('/diets', { date: dietDate.value, meal: m.meal, content: m.content })
-    }
-    ElMessage.success(`已记录 ${meals.length} 餐`)
-    mealInputs.value = { breakfast: '', lunch: '', dinner: '' }
-    await fetchDiets()
-  } catch (e) {
-    // 错误信息已由拦截器统一 alert
-  } finally {
-    dietSubmitting.value = false
-  }
-}
-
-async function updateDiet() {
-  const { id, meal, content } = editingDiet.value
-  if (!content.trim()) {
-    ElMessage.warning('请填写饮食内容')
-    return
-  }
-  dietSubmitting.value = true
-  try {
-    await api.put(`/diets/${id}`, {
-      date: dietDate.value,
-      meal: meal.trim() || null,
-      content: content.trim()
-    })
-    cancelDietEdit()
-    ElMessage.success('饮食已更新')
-    await fetchDiets()
-  } catch (e) {
-    // 错误信息已由拦截器统一 alert
-  } finally {
-    dietSubmitting.value = false
-  }
-}
-
 async function removeDiet(row) {
   if (!(await confirmRecordDeletion('饮食'))) return
   try {
     await api.delete(`/diets/${row.id}`)
-    if (editingDiet.value?.id === row.id) cancelDietEdit()
+    if (nutritionDraft.value?.id === row.id) nutritionDraft.value = null
     ElMessage.success('已删除')
     await fetchDiets()
   } catch (e) {
@@ -475,16 +405,14 @@ const recentMetrics = computed(() => {
 </script>
 
 <template>
-  <div class="page">
+  <main class="page">
     <el-card class="record-card">
-      <h2>记录</h2>
-      <p class="hint" style="margin-bottom: 20px">
-        记录每日训练、体征与饮食，管理长期训练偏好
-      </p>
+      <h1>记录</h1>
 
       <el-tabs v-model="activeTab">
         <!-- ============ 训练 ============ -->
         <el-tab-pane label="训练" name="workout">
+          <h2 class="sub-title">{{ editingWorkoutId != null ? '编辑训练' : '记录训练' }}</h2>
           <el-form ref="workoutForm" label-width="70px" @submit.prevent>
             <el-form-item label="日期" required>
               <el-date-picker
@@ -594,12 +522,12 @@ const recentMetrics = computed(() => {
           </el-alert>
 
           <div v-loading="workoutLoading" class="sub-list">
-            <div class="sub-title">
+            <h2 class="sub-title">
               最近训练记录
               <span v-if="workoutRecords.length" class="hint">
                 （近 30 天总训练量 {{ workoutTotalVolume }} kg）
               </span>
-            </div>
+            </h2>
             <el-table :data="workoutRecords" empty-text="暂无训练记录">
               <el-table-column type="expand">
                 <template #default="{ row }">
@@ -646,6 +574,7 @@ const recentMetrics = computed(() => {
 
         <!-- ============ 体征 ============ -->
         <el-tab-pane label="体征" name="metric">
+          <h2 class="sub-title">{{ editingMetricId != null ? '编辑体征' : '记录体征' }}</h2>
           <el-form ref="metricForm" label-width="70px" @submit.prevent>
             <el-form-item label="日期" required>
               <el-date-picker
@@ -722,7 +651,7 @@ const recentMetrics = computed(() => {
           </el-form>
 
           <div v-loading="metricLoading" class="sub-list">
-            <div class="sub-title">最近体征记录</div>
+            <h2 class="sub-title">最近体征记录</h2>
             <template v-if="metricsData">
               <el-alert
                 v-if="metricsData.latest"
@@ -773,92 +702,32 @@ const recentMetrics = computed(() => {
         </el-tab-pane>
 
         <!-- ============ 饮食 ============ -->
-        <el-tab-pane label="饮食" name="diet">
-          <el-button type="primary" plain @click="openNutrition()">智能记录营养</el-button>
-          <el-form ref="dietForm" label-width="70px" @submit.prevent>
-            <el-form-item label="日期" required>
-              <el-date-picker
-                v-model="dietDate"
-                type="date"
-                value-format="YYYY-MM-DD"
-                placeholder="选择日期"
-                :clearable="false"
-                :disabled-date="disableFuture"
-                style="width: 160px"
-              />
-            </el-form-item>
-            <template v-if="editingDiet">
-              <el-form-item label="餐次">
-                <el-input v-model="editingDiet.meal" maxlength="16" placeholder="如：早餐（可留空）" />
-              </el-form-item>
-              <el-form-item label="内容" required>
-                <el-input v-model="editingDiet.content" type="textarea" :rows="3" maxlength="2000" />
-              </el-form-item>
-            </template>
-            <template v-else>
-              <el-form-item label="早餐">
-                <el-input
-                  v-model="mealInputs.breakfast"
-                  type="textarea"
-                  :rows="2"
-                  maxlength="500"
-                  show-word-limit
-                  placeholder="如：燕麦 + 水煮蛋（可留空）"
-                />
-              </el-form-item>
-              <el-form-item label="午餐">
-                <el-input
-                  v-model="mealInputs.lunch"
-                  type="textarea"
-                  :rows="2"
-                  maxlength="500"
-                  show-word-limit
-                  placeholder="如：鸡胸肉 + 糙米 + 西兰花（可留空）"
-                />
-              </el-form-item>
-              <el-form-item label="晚餐">
-                <el-input
-                  v-model="mealInputs.dinner"
-                  type="textarea"
-                  :rows="2"
-                  maxlength="500"
-                  show-word-limit
-                  placeholder="如：清蒸鱼 + 红薯（可留空）"
-                />
-              </el-form-item>
-            </template>
-            <el-form-item>
-              <el-button
-                type="primary"
-                :loading="dietSubmitting"
-                @click="submitDiet"
-              >
-                {{ editingDiet ? '保存修改' : '记录饮食' }}
-              </el-button>
-              <el-button v-if="editingDiet" :disabled="dietSubmitting" @click="cancelDietEdit">
-                取消编辑
-              </el-button>
-              <el-button v-if="editingDiet" :disabled="dietSubmitting"
-                @click="openNutrition({ ...editingDiet, date: dietDate })">添加营养明细</el-button>
-            </el-form-item>
-          </el-form>
+        <el-tab-pane label="饮食" name="diet" lazy>
+          <div ref="dietEditor" class="diet-editor">
+            <h2 class="sub-title">{{ nutritionDraft ? '编辑饮食' : '记录饮食' }}</h2>
+            <DietNutritionForm :default-date="dietDate" :draft="nutritionDraft"
+              @date-change="dietDate = $event" @busy-change="dietFormBusy = $event"
+              @cancel="nutritionDraft = null" @saved="nutritionSaved" />
+          </div>
 
           <div v-loading="dietLoading" class="sub-list">
-            <div class="sub-title">最近饮食记录</div>
-            <el-alert v-if="selectedDayNutrition?.nutrition" :closable="false" class="volume-bar">
-              {{ dietDate }} 已记录营养估算
-              <strong>{{ selectedDayNutrition.nutrition.kcal }} 千卡 · 蛋白质 {{ selectedDayNutrition.nutrition.proteinG }} 克</strong>
-              <span v-if="selectedDayNutrition.mealsWithoutNutrition">
-                （另有 {{ selectedDayNutrition.mealsWithoutNutrition }} 条仅有文字）
+            <h2 class="sub-title">最近饮食记录</h2>
+            <el-alert v-if="selectedDayNutrition" :closable="false" class="volume-bar">
+              {{ dietDate }} 已知营养合计
+              <strong>{{ nutritionLabel(selectedDayNutrition.nutrition) }}</strong>
+              <span v-if="selectedDayNutrition.itemsMissingNutrition || selectedDayNutrition.mealsWithoutNutrition">
+                （有记录的营养值待补）
               </span>
             </el-alert>
             <el-table :data="dietRecords" empty-text="暂无饮食记录">
               <el-table-column type="expand">
                 <template #default="{ row }">
                   <div v-if="row.items?.length" class="exercise-detail">
-                    <div v-for="(item, i) in row.items" :key="i" class="exercise-detail-line">
-                      {{ item.name }} · {{ item.grams }} 克 · {{ item.kcal }} 千卡 · 蛋白质 {{ item.proteinG }} 克
-                      <a :href="item.source" target="_blank" rel="noopener noreferrer">来源</a>
+                    <div v-for="item in row.items" :key="item.itemId" class="exercise-detail-line">
+                      {{ item.name }} · {{ item.grams }} 克 · {{ nutritionLabel(item) }}
+                      <span v-if="item.nutritionSource">（{{ nutritionSourceLabels[item.nutritionSource] }}）</span>
+                      <a v-if="item.source && item.nutritionSource === 'catalog'"
+                        :href="item.source" target="_blank" rel="noopener noreferrer">来源</a>
                     </div>
                   </div>
                   <div v-else class="exercise-detail">这条记录仅保存了饮食文字。</div>
@@ -867,30 +736,29 @@ const recentMetrics = computed(() => {
               <el-table-column prop="date" label="日期" width="120" />
               <el-table-column label="餐次" width="90">
                 <template #default="{ row }">
-                  {{ mealLabel(row.meal) }}
+                  {{ mealLabel(row.meal) || '—' }}
                 </template>
               </el-table-column>
               <el-table-column prop="content" label="内容" min-width="220" show-overflow-tooltip />
-              <el-table-column label="营养估算" min-width="170">
+              <el-table-column label="营养合计" min-width="170">
                 <template #default="{ row }">
-                  <span v-if="row.nutrition">{{ row.nutrition.kcal }} 千卡 · 蛋白质 {{ row.nutrition.proteinG }} 克</span>
+                  <span v-if="row.nutrition || row.items?.length">{{ nutritionLabel(row.nutrition) }}</span>
                   <span v-else>—</span>
+                  <span v-if="row.itemsMissingNutrition && row.nutrition"> · {{ row.itemsMissingNutrition }} 项待补</span>
                 </template>
               </el-table-column>
               <el-table-column label="操作" width="120">
                 <template #default="{ row }">
-                  <el-button link type="primary" size="small" :disabled="dietSubmitting" @click="editDiet(row)">
+                  <el-button link type="primary" size="small" :disabled="dietFormBusy" @click="editDiet(row)">
                     编辑
                   </el-button>
-                  <el-button link type="danger" size="small" :disabled="dietSubmitting" @click="removeDiet(row)">
+                  <el-button link type="danger" size="small" :disabled="dietFormBusy" @click="removeDiet(row)">
                     删除
                   </el-button>
                 </template>
               </el-table-column>
             </el-table>
           </div>
-          <DietNutritionDialog v-model="nutritionDialog" :default-date="dietDate" :draft="nutritionDraft"
-            @saved="nutritionSaved" />
         </el-tab-pane>
 
         <!-- ============ 偏好 ============ -->
@@ -998,24 +866,23 @@ const recentMetrics = computed(() => {
         </el-tab-pane>
       </el-tabs>
     </el-card>
-  </div>
+  </main>
 </template>
 
 <style scoped>
+.diet-editor { margin-bottom: 20px; }
+
 .page {
-  padding: 24px;
-  display: flex;
-  justify-content: center;
+  padding: 24px var(--app-gutter);
 }
 
 .record-card {
-  width: 100%;
-  max-width: 960px;
+  --el-card-padding: clamp(12px, 2vw, 20px);
 }
 
-h2 {
+h1 {
   margin-bottom: 8px;
-  font-size: 18px;
+  font-size: 22px;
   color: #1f2937;
 }
 
@@ -1034,6 +901,11 @@ h2 {
   gap: 8px;
   margin-bottom: 8px;
   flex-wrap: wrap;
+}
+
+.exercise-row > :deep(.el-input),
+.exercise-row > :deep(.el-input-number) {
+  max-width: 100%;
 }
 
 .unit {
@@ -1077,7 +949,9 @@ h2 {
 
 .sub-list {
   margin-top: 16px;
+  padding-top: 16px;
   min-height: 40px;
+  border-top: 1px solid var(--el-border-color-lighter);
 }
 
 .exercise-detail {

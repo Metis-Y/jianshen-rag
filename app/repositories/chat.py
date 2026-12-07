@@ -7,6 +7,10 @@ from sqlalchemy.orm import Session
 from app.db import Conversation, Document, Feedback, Message, WorkoutLog
 from app.repositories.summary import progress_summary
 
+_HISTORY_TURNS = 6
+_HISTORY_MESSAGE_CHARS = 2000
+_HISTORY_TOTAL_CHARS = 6000
+
 
 def conversations_page(db: Session, user_id: int, page: int, size: int) -> tuple[int, list]:
     """会话分页：返回 (total, rows)。"""
@@ -36,6 +40,35 @@ def get_message(db: Session, message_id: int) -> Message | None:
 
 def message_ids(db: Session, conv_id: int) -> list[int]:
     return list(db.scalars(select(Message.id).where(Message.conversation_id == conv_id)).all())
+
+
+def conversation_history(db: Session, user_id: int, conv_id: int | None) -> list[dict[str, str]]:
+    """仅供模型使用的近期对话，按归属过滤，并保留完整的问答对。"""
+    if conv_id is None:
+        return []
+    rows = db.execute(
+        select(Message.role, func.substr(Message.content, 1, _HISTORY_MESSAGE_CHARS))
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(Conversation.id == conv_id, Conversation.user_id == user_id)
+        .order_by(Message.id.desc())
+        .limit(2 * _HISTORY_TURNS)
+    ).all()
+
+    history: list[dict[str, str]] = []
+    remaining = _HISTORY_TOTAL_CHARS
+    for (reply_role, reply), (question_role, question) in zip(rows[::2], rows[1::2]):
+        if (reply_role, question_role) != ("assistant", "user"):
+            break
+        if not reply or not question:
+            continue
+        size = len(question) + len(reply)
+        if size > remaining:
+            break
+        remaining -= size
+        history.extend(({"role": reply_role, "content": reply}, {"role": question_role, "content": question}))
+    # 查询从最新一轮开始，模型仍按对话发生顺序读取。
+    history.reverse()
+    return history
 
 
 def messages_with_feedback(db: Session, conv_id: int, user_id: int) -> tuple[list, dict]:
