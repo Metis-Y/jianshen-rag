@@ -148,11 +148,10 @@ def _my_data_block(snap: dict) -> str:
             if mx is not None:
                 lines.append(f"{name}目前最好成绩：{fmt_num(mx)}kg")
         elif mx is not None:
-            # 还差 = 目标重量 - 当前最好成绩；已达标时钳制为 0，避免出现负数
-            left = max(0.0, value - mx)
+            status = "已达标" if g["status"] == "achieved" else f"还差 {fmt_num(g['remaining'])}kg"
             lines.append(
                 f"{name}进度：目前 {fmt_num(mx)}kg / 目标 {fmt_num(value)}kg"
-                f"（还差 {fmt_num(round(left, 1))}kg）"
+                f"（{status}）"
             )
         else:
             lines.append(f"{name}目标：{fmt_num(value)}kg（暂无相关动作记录）")
@@ -181,13 +180,18 @@ def _my_data_block(snap: dict) -> str:
     # 用户自填目标（增肌/减脂等），与结构化的力量/体重目标分开表达
     if snap["goal"]:
         lines.append(f"目标：{snap['goal']}")
-    # 体重目标进度：用 abs 取绝对差，增重与减重都只报“相差多少”
-    if snap.get("target_weight") is not None and latest_weight is not None:
-        diff = abs(round(latest_weight["value"] - snap["target_weight"], 1))
-        lines.append(
-            f"体重进度：按最近称重 {fmt_num(latest_weight['value'])}kg / 目标 {fmt_num(snap['target_weight'])}kg"
-            f"（相差 {fmt_num(diff)}kg）"
-        )
+    if (goal := snap.get("weight_goal")) is not None:
+        direction = {"at_most": "≤", "at_least": "≥"}.get(goal["direction"], "")
+        status = "暂无称重"
+        if goal["status"] == "needs_direction":
+            status = "待确认目标方向"
+            if goal["remaining"] is not None:
+                status += f"，相差 {fmt_num(goal['remaining'])}kg"
+        elif goal["status"] == "achieved":
+            status = "已达标"
+        elif goal["remaining"] is not None:
+            status = f"还差 {fmt_num(goal['remaining'])}kg"
+        lines.append(f"体重目标：{direction}{fmt_num(goal['target'])}kg（{status}）")
     # 忌口列表：系统提示词要求模型给出饮食建议时必须避开
     if snap["allergies"]:
         lines.append(f"忌口：{'、'.join(snap['allergies'])}")

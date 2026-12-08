@@ -140,10 +140,11 @@ async function recognize() {
   }
 }
 
-async function save() {
-  if (busy.value || !canSave.value) return
+async function save(textOnly = false) {
+  if (busy.value || (!textOnly && !canSave.value)) return
   const payload = mealPayload()
-  payload.items = items.value.map((item) => {
+  if (textOnly && (!payload.date || !payload.content || !mealSelected.value || props.draft?.id)) return
+  payload.items = textOnly ? [] : items.value.map((item) => {
     const row = { foodId: item.foodId || null, name: item.name.trim() || null, grams: item.grams }
     if (item.original) row.itemId = item.original.itemId
     // 只传用户改过的营养字段，显式清空也要保留。
@@ -171,7 +172,7 @@ async function save() {
 </script>
 
 <template>
-  <el-form label-position="top" :disabled="busy" novalidate @submit.prevent="save">
+  <el-form label-position="top" :disabled="busy" novalidate @submit.prevent="save()">
     <div class="meal-meta">
       <el-form-item label="日期" required>
         <el-date-picker v-model="form.date" type="date" value-format="YYYY-MM-DD" :clearable="false"
@@ -200,7 +201,7 @@ async function save() {
     <p class="food-original">可直接添加食物，也可从上方的描述识别后修改。请填写食用时的可食重量，烹调过的食物填写熟重。</p>
     <div v-for="(item, index) in items" :key="item.key" class="food-row">
       <div v-if="item.portion" class="food-original">原文份量 {{ item.portion }}</div>
-      <div v-if="item.rawWeight" class="food-original">原文提到生重或生原料，请确认食物和熟重。</div>
+      <div v-if="item.rawWeight" class="food-original">原文提到生重。请填写实际吃下的可食重量，也可以只保存文字。</div>
       <div class="food-fields">
         <div class="food-choice">
           <el-input v-if="!item.foodId" v-model="item.name" maxlength="100" placeholder="填写食物名称" aria-label="食物名称" />
@@ -234,6 +235,8 @@ async function save() {
     <p v-else-if="form.content.trim()" class="food-original">明细为空时，仅保存饮食描述。</p>
     <div class="meal-submit">
       <el-button v-if="draft?.id" :disabled="busy" @click="emit('cancel')">取消编辑</el-button>
+      <el-button v-if="!draft?.id && items.length && form.content.trim()" :disabled="busy || !mealSelected"
+        @click="save(true)">仅保存文字</el-button>
       <el-button type="primary" native-type="submit" :loading="busy" :disabled="!canSave">保存饮食</el-button>
     </div>
   </el-form>

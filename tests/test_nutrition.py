@@ -17,6 +17,7 @@ from app import config
 from app.auth import create_token
 from app.db import Base, DietLog, DietLogItem, DietSubmission, FoodCatalog, User, get_db
 from app.diet_migration import migrate_diet_items
+from app.food_catalog import CATALOG_CSV, import_catalog, read_catalog
 from app.routers import diets
 from app.services import nutrition, tools
 
@@ -31,7 +32,8 @@ class DietNutritionTests(TestCase):
         with self.sessions() as db:
             db.add_all([User(id=1, username="owner", password_hash="unused"),
                         User(id=2, username="other", password_hash="unused")])
-            nutrition.seed_catalog(db)
+            import_catalog(db, read_catalog(CATALOG_CSV))
+            db.commit()
         jwt = patch.object(config, "JWT_SECRET", "test-only-signing-key-with-sufficient-length")
         jwt.start()
         self.addCleanup(jwt.stop)
@@ -94,7 +96,6 @@ class DietNutritionTests(TestCase):
         self.assertIsNone(second["grams"])
         self.assertIsNone(third["grams"])
         self.assertIsNone(draft["nutrition"])
-        self.assertIsNone(nutrition._portion_grams("50克", "150克熟鸡胸肉"))
 
     def test_preview_requires_a_cooked_weight_only_for_the_raw_item(self):
         draft = self.preview("鸡胸肉生重150克，米饭100克和香蕉80克",
@@ -108,6 +109,43 @@ class DietNutritionTests(TestCase):
         self.assertEqual(banana["foodId"], "usda-173944")
         self.assertEqual(banana["grams"], 80)
         self.assertIsNone(draft["nutrition"])
+
+    def test_preview_rejects_swapped_and_shared_portions(self):
+        swapped = self.preview("鸡胸肉150克、米饭100克",
+                               {"name": "鸡胸肉", "portion": "100克"},
+                               {"name": "米饭", "portion": "150克"})
+        self.assertEqual([item["grams"] for item in swapped["items"]], [None, None])
+        self.assertIsNone(swapped["nutrition"])
+        shared = self.preview("鸡胸肉150克米饭",
+                              {"name": "鸡胸肉", "portion": "150克"},
+                              {"name": "米饭", "portion": "150克"})
+        self.assertEqual([item["grams"] for item in shared["items"]], [None, None])
+
+    def test_raw_weight_label_does_not_hide_another_food_with_the_same_number(self):
+        draft = self.preview("鸡胸肉150克（生重），米饭150克",
+                             {"name": "鸡胸肉", "portion": "150克"},
+                             {"name": "米饭", "portion": "150克"})
+        self.assertTrue(draft["items"][0]["rawWeight"])
+        self.assertIsNone(draft["items"][0]["grams"])
+        self.assertEqual(draft["items"][1]["grams"], 150)
+
+    def test_csv_import_retires_absent_foods_and_preserves_the_saved_snapshot(self):
+        rows = read_catalog(CATALOG_CSV)
+        self.assertGreaterEqual(sum(row.active for row in rows), 100)
+        food_id = "usda-169757"
+        body = {"date": self.today, "items": [{"foodId": food_id, "grams": 100}]}
+        saved = self.client.post("/api/diets", headers=self.owner, json=body).json()["data"]
+        reduced = [row for row in rows if row.id != food_id]
+        with self.sessions() as db:
+            import_catalog(db, reduced)
+            import_catalog(db, reduced)
+            db.commit()
+            self.assertEqual(db.scalar(select(func.count()).select_from(FoodCatalog)), len(rows))
+        enabled = self.client.get("/api/diets/foods", headers=self.owner).json()["data"]["foods"]
+        self.assertNotIn(food_id, {row["id"] for row in enabled})
+        self.assertEqual(self.client.post("/api/diets", headers=self.owner, json=body).status_code, 400)
+        edited = self.client.put(f"/api/diets/{saved['id']}", headers=self.owner, json=body).json()["data"]
+        self.assertEqual(edited["nutrition"], saved["nutrition"])
 
     def test_raw_catalog_food_is_unavailable_for_new_records_but_old_snapshot_can_be_edited(self):
         raw_food = "usda-171077"

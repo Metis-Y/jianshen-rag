@@ -54,6 +54,7 @@ RERANK_MODEL = os.getenv("RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
 CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "500"))
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "80"))
 DENSE_RECALL_K = int(os.getenv("DENSE_RECALL_K", "10"))
+BM25_RECALL_K = int(os.getenv("BM25_RECALL_K", "10"))
 TOPK = int(os.getenv("TOPK", "5"))
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
 
@@ -63,6 +64,14 @@ CHAT_TIMEOUT = float(os.getenv("CHAT_TIMEOUT", "60"))
 
 # 存储
 DATA_DIR = os.getenv("DATA_DIR", "./data")
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+STORAGE_BACKEND = os.getenv("STORAGE_BACKEND", "postgresql" if DATABASE_URL else "sqlite").strip().lower()
+MLFLOW_TRACKING_URI = os.getenv("MLFLOW_TRACKING_URI", "")
 SQLITE_PATH = os.getenv("SQLITE_PATH", "./data/jianshen.db")
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "./data/uploads")
+CHUNKS_DIR = os.path.join(DATA_DIR, "chunks")
+if STORAGE_BACKEND == "postgresql":
+    postgres_docs = os.getenv("POSTGRES_DOCUMENT_DIR", os.path.join(DATA_DIR, "postgresql"))
+    UPLOAD_DIR = os.path.join(postgres_docs, "uploads")
+    CHUNKS_DIR = os.path.join(postgres_docs, "chunks")
 CHROMA_DB_PATH = os.getenv("CHROMA_DB_PATH", "./chroma_db")

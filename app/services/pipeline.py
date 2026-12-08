@@ -63,7 +63,7 @@ def split_chunks(pages: list[dict]) -> list[dict]:
 
 # 切片 JSON 的落盘路径：data/chunks/{doc_id}.json，供重试与人工排查复用
 def chunks_path(doc_id: int) -> str:
-    return os.path.join(config.DATA_DIR, "chunks", f"{doc_id}.json")
+    return os.path.join(config.CHUNKS_DIR, f"{doc_id}.json")
 
 
 def save_chunks(doc_id: int, doc_title: str, category: str, chunks: list[dict]) -> None:

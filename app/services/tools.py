@@ -9,21 +9,17 @@
 """
 import logging
 from datetime import date
+from typing import Literal, Self
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.db import Preference
 from app.repositories import records, users
-from app.schemas import DietIn, DietPreviewIn, MetricIn, WorkoutIn
-from app.services import index, nutrition, records as record_service
+from app.schemas import DietIn, DietPreviewIn, ExerciseName, GoalDirection, MetricIn, PositiveWeight, StrengthGoalIn, WorkoutIn
+from app.services import goals, index, nutrition, records as record_service
 
 log = logging.getLogger("app")
-
-
-class StrengthGoalIn(BaseModel):
-    name: str = Field(min_length=1, max_length=16)
-    value: float = Field(gt=0)
 
 
 class SetGoalArgs(BaseModel):
@@ -31,8 +27,20 @@ class SetGoalArgs(BaseModel):
 
     goal: str | None = Field(default=None, max_length=32)  # 增肌/减脂/维持
     allergies: list[str] | None = None
-    target_weight: float | None = Field(default=None, gt=0)
-    strength_goals: list[StrengthGoalIn] | None = None
+    target_weight: PositiveWeight | None = None
+    weight_direction: GoalDirection | None = None
+    strength_goals: list[StrengthGoalIn] | None = Field(default=None, max_length=20)
+
+
+class ArchiveGoalArgs(BaseModel):
+    kind: Literal["weight", "strength"]
+    exercise_name: ExerciseName | None = None
+
+    @model_validator(mode="after")
+    def require_exercise(self) -> Self:
+        if (self.kind == "strength") != (self.exercise_name is not None):
+            raise ValueError("归档力量目标时需填写动作名")
+        return self
 
 
 class KnowledgeSearchArgs(BaseModel):
@@ -55,7 +63,7 @@ TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "log_workout",
-            "description": "记录一次训练：动作列表（name 必填；weight/sets/reps 可选，三项齐全才计入训练量）。date 用 YYYY-MM-DD，省略记今天。",
+            "description": "记录一次训练。动作只填 name 也可保存。一个动作有多种重量或次数时放入同一个动作的 groups，三项齐全才计入训练量。date 省略记今天。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -69,6 +77,18 @@ TOOL_SCHEMAS: list[dict] = [
                                 "weight": {"type": "number", "description": "重量 kg"},
                                 "sets": {"type": "integer", "description": "组数"},
                                 "reps": {"type": "integer", "description": "每组次数"},
+                                "groups": {
+                                    "type": "array",
+                                    "description": "按重量和次数分组。使用 groups 时省略动作层面的 weight/sets/reps。",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "weight": {"type": "number", "description": "重量 kg，未知省略"},
+                                            "sets": {"type": "integer", "description": "同类组数"},
+                                            "reps": {"type": "integer", "description": "每组次数"},
+                                        },
+                                    },
+                                },
                             },
                             "required": ["name"],
                         },
@@ -133,13 +153,15 @@ TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "set_goal",
-            "description": "更新长期目标与偏好：goal=增肌/减脂/维持；allergies=忌口列表；target_weight=目标体重kg；strength_goals=力量目标列表（动作名+目标重量kg）。只回填用户明确提到的字段。",
+            "description": "更新长期目标与偏好。力量目标只改提到的动作。新设体重目标时需要用户给出达到或低于、达到或高于的方向，未知时先确认。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "goal": {"type": "string", "enum": ["增肌", "减脂", "维持"]},
                     "allergies": {"type": "array", "items": {"type": "string"}},
                     "target_weight": {"type": "number", "description": "目标体重 kg"},
+                    "weight_direction": {"type": "string", "enum": ["at_most", "at_least"],
+                                         "description": "at_most 表示达到或低于，at_least 表示达到或高于"},
                     "strength_goals": {
                         "type": "array",
                         "items": {
@@ -154,6 +176,14 @@ TOOL_SCHEMAS: list[dict] = [
                 },
                 "required": [],
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "archive_goal",
+            "description": "只有用户明确要求归档或删除目标时使用。体重目标用 weight，力量目标用 strength 并提供动作名。",
+            "parameters": ArchiveGoalArgs.model_json_schema(),
         },
     },
 ]
@@ -175,8 +205,9 @@ def _log_workout(user, db, body: WorkoutIn, document_ids=None) -> dict:
     """保存一笔训练，并返回包含训练量的确认消息。"""
     # 聊天和记录页复用同一个训练保存服务。
     row = record_service.save_workout(db, user.id, body)
-    volume = records.exercise_volume(row.exercises)
-    message = f"已记录 {row.date.isoformat()} 训练（{len(row.exercises)} 个动作，训练量 {volume}kg）"
+    volume = records.recorded_volume(row)
+    volume_text = f"，训练量 {volume:g}kg" if volume is not None else ""
+    message = f"已记录 {row.date.isoformat()} 训练（{len(row.details)} 个动作{volume_text}）"
     return {"data": {"message": message}}
 
 
@@ -216,6 +247,10 @@ def _preview_diet(user, db, body: DietPreviewIn, document_ids=None) -> dict:
 
 def _set_goal(user, db, p: SetGoalArgs, document_ids=None) -> dict:
     """按本轮提供的字段更新用户目标与偏好。"""
+    goals.sync_goals(
+        db, user.id, weight_provided=p.target_weight is not None, target_weight=p.target_weight,
+        direction=p.weight_direction, strength_goals=p.strength_goals, require_weight_direction=True,
+    )
     pref = users.get_preference(db, user.id)
     if pref is None:
         pref = Preference(user_id=user.id)
@@ -227,19 +262,19 @@ def _set_goal(user, db, p: SetGoalArgs, document_ids=None) -> dict:
     if p.allergies is not None:
         pref.allergies = p.allergies
         changed.append("忌口")
-    # 从已有目标开始合并，保留本轮未提供的目标项。
-    targets = dict(pref.targets or {})
-    if p.target_weight is not None:
-        targets["weight"] = p.target_weight
+    if p.target_weight is not None or p.weight_direction is not None:
         changed.append("目标体重")
-    if p.strength_goals is not None:
-        targets["strength"] = [{"name": g.name.strip(), "value": g.value} for g in p.strength_goals]
+    if p.strength_goals:
         changed.append("力量目标")
-    pref.targets = targets
-    db.commit()
+    goals.commit_goals(db)
     if not changed:
         return {"data": {"message": "未识别到可更新的目标字段"}}
     return {"data": {"message": "已更新偏好：" + "、".join(changed)}}
+
+
+def _archive_goal(user, db, body: ArchiveGoalArgs, document_ids=None) -> dict:
+    goals.archive_named_goal(db, user.id, body.kind, body.exercise_name)
+    return {"data": {"message": f"已归档{body.exercise_name or '体重'}目标"}}
 
 
 _WRITE_TOOLS = {
@@ -247,6 +282,7 @@ _WRITE_TOOLS = {
     "log_metric": (MetricIn, _log_metric),
     "log_diet": (DietPreviewIn, _log_diet),
     "set_goal": (SetGoalArgs, _set_goal),
+    "archive_goal": (ArchiveGoalArgs, _archive_goal),
 }
 
 _EXECUTORS = {
@@ -283,6 +319,9 @@ def execute(
         return result
     except ValidationError as exc:
         return {"error": f"参数错误：{exc}"}
+    except HTTPException as exc:
+        db.rollback()
+        return {"error": str(exc.detail)}
     except Exception:
         db.rollback()
         log.exception("工具 %s 执行失败", name)

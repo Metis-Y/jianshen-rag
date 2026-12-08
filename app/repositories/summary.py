@@ -2,10 +2,12 @@
 import datetime as dt
 
 import mlflow
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db import WorkoutLog
+from app.db import Exercise, WorkoutLog
 from app.repositories import records, users
+from app.services import goals
 
 
 def fmt_num(value: float, digits: int = 1) -> int | float:
@@ -15,7 +17,7 @@ def fmt_num(value: float, digits: int = 1) -> int | float:
 
 def _training_period(rows: list[WorkoutLog], start: dt.date, end: dt.date) -> dict:
     sessions = [row for row in rows if start <= row.date <= end]
-    volumes = [records.recorded_volume(row.exercises) for row in sessions]
+    volumes = [records.recorded_volume(row) for row in sessions]
     measured = [volume for volume in volumes if volume is not None]
     return {
         "startDate": start.isoformat(),
@@ -92,46 +94,33 @@ def summarize(db: Session, user_id: int) -> dict:
     has_any_diet = records.any_diet(db, user_id)
 
     pref = users.get_preference(db, user_id)
-    targets = (pref.targets or {}) if pref else {}
-
-    all_rows = records.workout_rows(db, user_id, end=today)
+    latest_workouts = records.workout_rows(db, user_id, end=today, limit=3)
     recent_sessions = [
-        {"date": row.date.isoformat(), "volume": records.recorded_volume(row.exercises)}
-        for row in reversed(all_rows[:3])
+        {"date": row.date.isoformat(), "volume": records.recorded_volume(row)}
+        for row in reversed(latest_workouts)
     ]
 
-    # 力量目标进度：每条目标按动作名匹配最好成绩（兼容旧单目标/squat 格式）
-    strength_goals = targets.get("strength") or []
-    if isinstance(strength_goals, dict):
-        strength_goals = [strength_goals]
-    if not strength_goals and targets.get("squat") is not None:
-        strength_goals = [{"name": "深蹲", "value": targets.get("squat")}]
-    if not strength_goals:
-        strength_goals = [{"name": "深蹲", "value": None}]  # 无目标时仅展示最好成绩
-    goal_progress: list[dict] = []
-    for g in strength_goals:
-        name = (str(g.get("name") or "深蹲")).strip() or "深蹲"
-        value = g.get("value")
-        mx: float | None = None
-        for w in all_rows:
-            for ex in w.exercises or []:
-                if (
-                    isinstance(ex, dict)
-                    and ex.get("weight") is not None
-                    and records.same_exercise(name, ex.get("name"))
-                ):
-                    mx = max(mx or 0.0, float(ex["weight"]))
-        goal_progress.append({"name": name, "value": value, "max": mx})
+    targets = goals.goal_progress(db, user_id, goals.goal_rows(db, user_id), today)
+    weight_goal = next((goal for goal in targets if goal["kind"] == "weight"), None)
+    goal_progress = [
+        {"name": goal["exerciseName"], "value": goal["target"], "max": goal["current"],
+         "status": goal["status"], "remaining": goal["remaining"]}
+        for goal in targets if goal["kind"] == "strength"
+    ]
+    if not goal_progress:
+        squat_id = db.scalar(select(Exercise.id).where(Exercise.user_id == user_id, Exercise.key == "深蹲"))
+        maximum = records.max_weights(db, user_id, today, {squat_id}).get(squat_id) if squat_id else None
+        goal_progress.append({"name": "深蹲", "value": None, "max": maximum})
 
     return {
         "progress": progress,
         "recent_sessions": recent_sessions,
-        "has_any_workout": bool(all_rows),
+        "has_any_workout": bool(latest_workouts),
         "has_any_metric": records.any_metric(db, user_id),
         "goal": pref.goal if pref else None,
         "allergies": pref.allergies if pref and pref.allergies else [],
         "recent_diets": recent_diets,
         "has_any_diet": has_any_diet,
-        "target_weight": targets.get("weight"),
+        "weight_goal": weight_goal,
         "goal_progress": goal_progress,
     }

@@ -1,19 +1,14 @@
-"""Chroma 向量索引（D3/D4）：文档碎片 入索引 / 出索引 / 检索。
-
-集合 `kb_main` 在模块导入（应用启动）时 get_or_create，索引结构用 Chroma 默认 HNSW；
-embedding 走 OpenAI 兼容接口（config.EMBEDDING_*），向量为单精度维度序列，
-Chroma 只存向量 + 明文 + metadata（值仅 str/int，不含 None）。
-"""
+"""文档索引和检索的公共入口，负责向量化、选择存储后端及重排。"""
 import json
 import logging
 import urllib.request
+from functools import cache
 
-import chromadb
 import mlflow
-from chromadb.config import Settings
 from openai import OpenAI
 
 from app import config
+from app.repositories import knowledge_postgres
 
 log = logging.getLogger("app")
 
@@ -21,20 +16,21 @@ _COLLECTION_NAME = "kb_main"
 _EMBED_BATCH = 32          # embedding 请求批量上限兜底（硅基流动等平台的稳定批量）
 _META_TEXT_MAX = 200       # 元数据文本截断，避免超长文件名/来源撑爆 Chroma 元数据
 
-# 本地持久化向量库客户端：数据以目录形式落盘在 CHROMA_DB_PATH，重启后自动恢复
-# Settings(anonymized_telemetry=False)：关闭 Chroma 的匿名使用统计上报
-_client = chromadb.PersistentClient(
-    path=config.CHROMA_DB_PATH,
-    settings=Settings(anonymized_telemetry=False),
-)
-# 启动时确保集合存在：不存在则按默认 HNSW 参数创建，存在则直接复用
-_collection = _client.get_or_create_collection(
-    name=_COLLECTION_NAME,
-    embedding_function=None,  # 向量外部生成，禁用内置 download-on-demand 模型
-)
-
 # embedding 客户端懒加载单例：首次真正调用时才创建，缺密钥也不会在导入期失败
 _embed_client: OpenAI | None = None
+
+
+@cache
+def _chroma_client(path: str):
+    import chromadb
+    from chromadb.config import Settings
+
+    return chromadb.PersistentClient(path=path, settings=Settings(anonymized_telemetry=False))
+
+
+@cache
+def _chroma_collection(path: str):
+    return _chroma_client(path).get_or_create_collection(_COLLECTION_NAME, embedding_function=None)
 
 
 def _embed_client_get() -> OpenAI:
@@ -99,9 +95,12 @@ def index_document(
     texts = [str(c["text"]) for c in chunks]
     # 先把全部碎片向量化（_embed 内部分批），再整体写入，减少 Chroma 写事务次数
     vectors = _embed(texts)
+    if config.STORAGE_BACKEND == "postgresql":
+        knowledge_postgres.index_document(doc_id, chunks, vectors)
+        return
     # 先删后加可保证同名 id 幂等；上传是新 doc_id，重试前已显式 remove，此处等价防重
     # collection.add：ids/embeddings/documents/metadatas 四个列表按下标一一对应
-    _collection.add(
+    _chroma_collection(config.CHROMA_DB_PATH).add(
         ids=[f"{doc_id}:{c['seq']}" for c in chunks],
         embeddings=vectors,
         documents=texts,
@@ -113,9 +112,19 @@ def index_document(
 
 
 def remove_document(doc_id: int) -> None:
-    """删除某文档的全部向量（where doc_id 匹配）。"""
-    # collection.delete + where：按 metadata 精确匹配批量删除，一次清掉该文档所有切片
-    _collection.delete(where={"doc_id": int(doc_id)})
+    """删除某文档的全部切片。"""
+    if config.STORAGE_BACKEND == "postgresql":
+        knowledge_postgres.remove_document(doc_id)
+    else:
+        _chroma_collection(config.CHROMA_DB_PATH).delete(where={"doc_id": int(doc_id)})
+
+
+def public_chunks() -> dict:
+    if config.STORAGE_BACKEND == "postgresql":
+        return knowledge_postgres.public_chunks()
+    return _chroma_client(config.CHROMA_DB_PATH).get_collection(_COLLECTION_NAME, embedding_function=None).get(
+        where={"is_public": True}, include=["embeddings", "documents", "metadatas"],
+    )
 
 
 @mlflow.trace(name="retrieve.rerank")
@@ -167,12 +176,33 @@ def retrieve(
     document_ids: list[int] | None = None,
     with_scores: bool = False,
 ) -> list[dict]:
-    """私有向量检索：默认全库（本人文档）；document_ids 非空时限定文档范围。
+    """按用户和文档范围召回候选，统一重排后返回片段。"""
+    vector = _embed([question])[0]
+    recall_k = dense_recall_limit(top_k)
+    if config.STORAGE_BACKEND == "postgresql":
+        hits = knowledge_postgres.search(owner_id, question, vector, document_ids, recall_k, config.BM25_RECALL_K)
+    else:
+        hits = _chroma_recall(owner_id, vector, document_ids, recall_k)
 
-    返回按相似度排序的 [{doc_id, doc_title, seq, source, text}]（text 取明文）。
-    with_scores=True 时额外附 distance（向量距离）、recall_rank（粗排名次）、
-    rerank_score / rerank_rank（精排分数与名次，未走精排则缺失）。
-    """
+    for rank, hit in enumerate(hits, 1):
+        if with_scores:
+            hit["recall_rank"] = rank
+            if hit.get("rrf_score") is not None:
+                hit["rrf_score"] = float(hit["rrf_score"])
+        else:
+            for name in ("distance", "bm25_score", "rrf_score"):
+                hit.pop(name, None)
+    if len(hits) > int(top_k) and config.RERANK_API_KEY:
+        try:
+            hits = _rerank(question, hits, with_scores)
+        except Exception:
+            log.warning("rerank 失败，降级使用粗排结果")
+    return _diversify(hits, int(top_k))
+
+
+def _chroma_recall(
+    owner_id: int, vector: list[float], document_ids: list[int] | None, recall_k: int,
+) -> list[dict]:
     # 可见集合：本人文档 + 公共知识库文档
     base: dict = {
         # where 语义：$or 满足其一即可（本人文档 或 公共文档）
@@ -192,42 +222,27 @@ def retrieve(
     else:
         where = base
 
-    # 向量化 question（embedding 维度直接透传，无特殊处理）
-    query_vec = _embed([question])[0]
-    recall_k = dense_recall_limit(top_k)
-    # collection.query：向量近邻检索，n_results 为召回条数；where 先按 metadata 过滤再比距离
-    result = _collection.query(
-        query_embeddings=[query_vec],
+    result = _chroma_collection(config.CHROMA_DB_PATH).query(
+        query_embeddings=[vector],
         n_results=recall_k,
         where=where,
     )
 
-    ids = result.get("ids") or [[]]
     metas = result.get("metadatas") or [[]]
     docs = result.get("documents") or [[]]
     dists = result.get("distances") or [[]]
 
     hits: list[dict] = []
     for i, meta in enumerate(metas[0]):
-        hit = {
+        hits.append({
             "doc_id": meta.get("doc_id"),
             "doc_title": (meta.get("doc_title") or ""),
             "seq": meta.get("seq", 0),
             "source": (meta.get("source") or ""),
             "text": docs[0][i] if i < len(docs[0]) else "",
-        }
-        if with_scores:
-            hit["distance"] = dists[0][i] if i < len(dists[0]) else None
-            hit["recall_rank"] = i + 1
-        hits.append(hit)
-
-    # 精排：候选比 top_k 多且配置了 rerank 时才走精排；失败降级用粗排顺序，不拖崩问答
-    if len(hits) > int(top_k) and config.RERANK_API_KEY:
-        try:
-            hits = _rerank(question, hits, with_scores)
-        except Exception:
-            log.warning("rerank 失败，降级使用粗排结果")
-    return _diversify(hits, int(top_k))
+            "distance": dists[0][i] if i < len(dists[0]) else None,
+        })
+    return hits
 
 
 @mlflow.trace(name="retrieve.diversify")

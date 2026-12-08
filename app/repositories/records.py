@@ -1,55 +1,59 @@
 """训练/体征/饮食记录数据访问 + 训练量口径。"""
 from datetime import date
+from unicodedata import normalize
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.db import BodyMetric, DietLog, WorkoutLog
+from app.db import BodyMetric, DietLog, Exercise, WorkoutExercise, WorkoutLog, WorkoutSetGroup
+from app.storage import insert_for
 
 
-def exercise_volume(exercises: list) -> float:
-    """兼容记录接口的数值返回，快速记录的训练量为 0。"""
-    return recorded_volume(exercises) or 0.0
-
-
-def recorded_volume(exercises: list) -> float | None:
-    """负重总量 = Σ weight×sets×reps；没有完整的动作数据时返回 None。"""
+def recorded_volume(workout: WorkoutLog) -> float | None:
+    """负重总量 = Σ weight×sets×reps。缺少完整组次时返回 None。"""
     total = None
-    for item in exercises or []:
-        weight, sets, reps = item.get("weight"), item.get("sets"), item.get("reps")
-        if weight is None or sets is None or reps is None:
-            continue
-        total = (total or 0.0) + float(weight) * int(sets) * int(reps)
+    for exercise in workout.details:
+        for group in exercise.groups:
+            if group.weight is not None and group.sets is not None and group.reps is not None:
+                total = (total or 0.0) + group.weight * group.sets * group.reps
     return total
 
 
-# 动作名对齐：目标动作与记录动作默认"完全相等"才算同一动作。
-# 不再用"名字包含"猜（会误算，"深蹲"会命中"保加利亚深蹲"并取错重量）。
-# 如需把常见写法视作同一动作，在 _EXERCISE_ALIASES 逐条登记（宁缺毋滥：
-# 错登一条 = 又引入一次误匹配）。表为空即纯精确匹配。
-_EXERCISE_ALIASES: dict[str, str] = {}
+def normalize_exercise(name: str) -> str:
+    return normalize("NFKC", name).strip().casefold()
 
 
-def normalize_exercise(name: str | None) -> str:
-    """动作名归一：去首尾空白，再查别名表（表为空则等价纯精确匹配）。"""
-    n = (name or "").strip()
-    return _EXERCISE_ALIASES.get(n, n)
+def resolve_exercise(db: Session, user_id: int, name: str) -> Exercise:
+    key = normalize_exercise(name)
+    db.execute(insert_for(db, Exercise).values(user_id=user_id, key=key, name=name)
+               .on_conflict_do_nothing(index_elements=["user_id", "key"]))
+    return db.scalars(select(Exercise).where(Exercise.user_id == user_id, Exercise.key == key)).one()
 
 
-def same_exercise(a: str | None, b: str | None) -> bool:
-    """两个动作名是否同一动作：归一后完全相等才算，宁可漏报、不误报。"""
-    return normalize_exercise(a) == normalize_exercise(b)
+def max_weights(db: Session, user_id: int, end: date, exercise_ids: set[int]) -> dict[int, float]:
+    if not exercise_ids:
+        return {}
+    rows = db.execute(
+        select(WorkoutExercise.exercise_id, func.max(WorkoutSetGroup.weight))
+        .join(WorkoutLog, WorkoutLog.id == WorkoutExercise.workout_id)
+        .join(WorkoutSetGroup, WorkoutSetGroup.workout_exercise_id == WorkoutExercise.id)
+        .where(WorkoutLog.user_id == user_id, WorkoutLog.date <= end,
+               WorkoutExercise.exercise_id.in_(exercise_ids), WorkoutSetGroup.weight.is_not(None))
+        .group_by(WorkoutExercise.exercise_id)
+    )
+    return {exercise_id: weight for exercise_id, weight in rows}
 
 
 def workout_rows(
-    db: Session, user_id: int, start: date | None = None, end: date | None = None
+    db: Session, user_id: int, start: date | None = None, end: date | None = None, *, limit: int | None = None,
 ) -> list[WorkoutLog]:
     stmt = select(WorkoutLog).where(WorkoutLog.user_id == user_id)
     if start is not None:
         stmt = stmt.where(WorkoutLog.date >= start)
     if end is not None:
         stmt = stmt.where(WorkoutLog.date <= end)
-    return db.scalars(stmt.order_by(WorkoutLog.date.desc(), WorkoutLog.id.desc())).all()
+    stmt = stmt.order_by(WorkoutLog.date.desc(), WorkoutLog.id.desc())
+    return db.scalars(stmt.limit(limit)).all()
 
 
 def metric_rows(

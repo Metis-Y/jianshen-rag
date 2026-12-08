@@ -3,6 +3,7 @@ import { ref, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../api.js'
 import DietNutritionForm from '../components/DietNutritionForm.vue'
+import FitnessGoals from '../components/FitnessGoals.vue'
 import { mealLabel } from '../meal.js'
 
 // ---------- 日期工具 ----------
@@ -51,37 +52,60 @@ async function confirmRecordDeletion(label) {
 // ---------- 训练 ----------
 const workoutForm = ref(null)
 const editingWorkoutId = ref(null)
+const editingWorkoutVersion = ref(null)
 const workoutDate = ref(todayStr())
 const workoutNote = ref('')
-const exerciseRows = ref([{ name: '', weight: null, sets: null, reps: null }])
+const exerciseRows = ref([{ name: '', groups: [] }])
 const workoutSubmitting = ref(false)
 const workoutLoading = ref(false)
 const lastVolume = ref(null)
 const workoutRecords = ref([])
 const workoutTotalVolume = ref(0)
+let workoutRequest = null
 
 function addExerciseRow() {
-  exerciseRows.value.push({ name: '', weight: null, sets: null, reps: null })
+  exerciseRows.value.push({ name: '', groups: [] })
 }
 function removeExerciseRow(index) {
   if (exerciseRows.value.length <= 1) return
   exerciseRows.value.splice(index, 1)
 }
 
-function editWorkout(row) {
-  editingWorkoutId.value = row.id
-  workoutDate.value = row.date
-  workoutNote.value = row.note ?? ''
-  exerciseRows.value = row.exercises.map((exercise) => ({ ...exercise }))
-  lastVolume.value = null
-  scrollToForm(workoutForm)
+async function editWorkout(row) {
+  if (workoutSubmitting.value) return
+  workoutSubmitting.value = true
+  try {
+    const detail = await api.get(`/workouts/${row.id}`)
+    editingWorkoutId.value = detail.id
+    editingWorkoutVersion.value = detail.version
+    workoutDate.value = detail.date
+    workoutNote.value = detail.note ?? ''
+    exerciseRows.value = detail.exerciseDetails.map(({ name, groups }) => ({ name, groups }))
+    lastVolume.value = null
+    scrollToForm(workoutForm)
+  } catch {
+    // 请求错误由接口拦截器提示。
+  } finally {
+    workoutSubmitting.value = false
+  }
 }
 
 function resetWorkoutForm() {
   if (editingWorkoutId.value != null) workoutDate.value = todayStr()
   editingWorkoutId.value = null
-  exerciseRows.value = [{ name: '', weight: null, sets: null, reps: null }]
+  editingWorkoutVersion.value = null
+  exerciseRows.value = [{ name: '', groups: [] }]
   workoutNote.value = ''
+  workoutRequest = null
+}
+
+function createWorkoutRequestId() {
+  if (globalThis.crypto.randomUUID) return globalThis.crypto.randomUUID()
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const value = Array.from(bytes, (n) => n.toString(16).padStart(2, '0')).join('')
+  return [value.slice(0, 8), value.slice(8, 12), value.slice(12, 16), value.slice(16, 20), value.slice(20)].join('-')
 }
 
 async function fetchWorkouts() {
@@ -100,6 +124,7 @@ async function fetchWorkouts() {
 }
 
 async function submitWorkout() {
+  if (workoutSubmitting.value) return
   if (!workoutDate.value) {
     ElMessage.warning('请选择训练日期')
     return
@@ -107,13 +132,10 @@ async function submitWorkout() {
   // 快速模式：只填动作名也可提交；空动作行直接忽略
   const exercises = exerciseRows.value
     .filter((r) => r.name && r.name.trim())
-    .map((r) => {
-      const ex = { name: r.name.trim() }
-      if (r.weight != null) ex.weight = r.weight
-      if (r.sets != null) ex.sets = r.sets
-      if (r.reps != null) ex.reps = r.reps
-      return ex
-    })
+    .map((row) => ({
+      name: row.name.trim(),
+      groups: row.groups.filter(({ weight, sets, reps }) => weight != null || sets != null || reps != null),
+    }))
   if (!exercises.length) {
     ElMessage.warning('请至少填写一个动作名')
     return
@@ -126,11 +148,15 @@ async function submitWorkout() {
       note: workoutNote.value.trim() || undefined
     }
     if (editingWorkoutId.value == null) {
-      const data = await api.post('/workouts', payload)
-      lastVolume.value = data.volume
+      const signature = JSON.stringify(payload)
+      if (workoutRequest?.signature !== signature) {
+        workoutRequest = { signature, id: createWorkoutRequestId() }
+      }
+      const data = await api.post('/workouts', { ...payload, requestId: workoutRequest.id })
+      lastVolume.value = data.recordedVolume
       ElMessage.success('训练已记录')
     } else {
-      await api.put(`/workouts/${editingWorkoutId.value}`, payload)
+      await api.put(`/workouts/${editingWorkoutId.value}`, { ...payload, version: editingWorkoutVersion.value })
       ElMessage.success('训练已更新')
     }
     resetWorkoutForm()
@@ -145,7 +171,7 @@ async function submitWorkout() {
 async function removeWorkout(row) {
   if (!(await confirmRecordDeletion('训练'))) return
   try {
-    await api.delete(`/workouts/${row.id}`)
+    await api.delete(`/workouts/${row.id}`, { params: { version: row.version } })
     if (editingWorkoutId.value === row.id) resetWorkoutForm()
     ElMessage.success('已删除')
     await fetchWorkouts()
@@ -154,13 +180,12 @@ async function removeWorkout(row) {
   }
 }
 
-// 动作明细文案：快速记录只存动作名，缺省字段不展示（如"深蹲 80kg×5组×5次"）
-function fmtExercise(ex) {
+function fmtSetGroup(group) {
   const parts = []
-  if (ex.weight != null) parts.push(`${ex.weight}kg`)
-  if (ex.sets != null) parts.push(`${ex.sets}组`)
-  if (ex.reps != null) parts.push(`${ex.reps}次`)
-  return parts.length ? `${ex.name} ${parts.join('×')}` : ex.name
+  if (group.weight != null) parts.push(`${group.weight} kg`)
+  if (group.reps != null) parts.push(`${group.reps} 次`)
+  if (group.sets != null) parts.push(`${group.sets} 组`)
+  return parts.join(' × ')
 }
 
 // ---------- 体征 ----------
@@ -320,8 +345,6 @@ const GOAL_OPTIONS = [
   { label: '维持', value: '维持' }
 ]
 const goal = ref(null)
-const targetWeight = ref(null)
-const strengthGoals = ref([{ name: '', value: null }])
 const allergyTags = ref([])
 const allergyInput = ref('')
 const preferenceLoading = ref(false)
@@ -339,24 +362,11 @@ function removeAllergyTag(tag) {
   allergyTags.value = allergyTags.value.filter((t) => t !== tag)
 }
 
-function addStrengthGoal() {
-  strengthGoals.value.push({ name: '', value: null })
-}
-function removeStrengthGoal(index) {
-  if (strengthGoals.value.length <= 1) return
-  strengthGoals.value.splice(index, 1)
-}
-
 async function fetchPreference() {
   preferenceLoading.value = true
   try {
     const data = await api.get('/preference')
     goal.value = (data && data.goal) || null
-    targetWeight.value = (data && data.targetWeight) || null
-    const goals = (data && Array.isArray(data.strengthGoals) && data.strengthGoals) || []
-    strengthGoals.value = goals.length
-      ? goals.map((g) => ({ name: g.name || '', value: g.value ?? null }))
-      : [{ name: '', value: null }]
     allergyTags.value = (data && Array.isArray(data.allergies) && data.allergies) || []
   } catch (e) {
     // 错误信息已由拦截器统一 alert
@@ -372,15 +382,9 @@ async function savePreference() {
     if (allergyInput.value.trim()) {
       addAllergyTag()
     }
-    // 整体覆盖：清空场景下 goal=null、allergies=[] 原样提交
-    const strengthGoalsPayload = strengthGoals.value
-      .filter((g) => g.name.trim() && g.value != null)
-      .map((g) => ({ name: g.name.trim(), value: g.value }))
     await api.put('/preference', {
       goal: goal.value || null,
-      allergies: allergyTags.value.map((t) => t.trim()).filter(Boolean),
-      targetWeight: targetWeight.value ?? null,
-      strengthGoals: strengthGoalsPayload
+      allergies: allergyTags.value.map((t) => t.trim()).filter(Boolean)
     })
     ElMessage.success('偏好已保存')
     await fetchPreference()
@@ -428,60 +432,32 @@ const recentMetrics = computed(() => {
 
             <el-form-item label="动作">
               <div class="exercise-list">
-                <div
-                  v-for="(row, index) in exerciseRows"
-                  :key="index"
-                  class="exercise-row"
-                >
-                  <el-input
-                    v-model="row.name"
-                    placeholder="动作名（如：深蹲）"
-                    style="width: 220px"
-                  />
-                  <el-input-number
-                    v-model="row.weight"
-                    :min="0"
-                    :step="0.5"
-                    placeholder="重量"
-                    controls-position="right"
-                    style="width: 120px"
-                  />
-                  <span class="unit">kg</span>
-                  <el-input-number
-                    v-model="row.sets"
-                    :min="0"
-                    :step="1"
-                    :precision="0"
-                    placeholder="组数"
-                    controls-position="right"
-                    style="width: 110px"
-                  />
-                  <span class="unit">组</span>
-                  <el-input-number
-                    v-model="row.reps"
-                    :min="0"
-                    :step="1"
-                    :precision="0"
-                    placeholder="次数"
-                    controls-position="right"
-                    style="width: 110px"
-                  />
-                  <span class="unit">次</span>
-                  <el-button
-                    type="danger"
-                    plain
-                    size="small"
-                    :disabled="exerciseRows.length <= 1"
-                    @click="removeExerciseRow(index)"
-                  >
-                    删除
-                  </el-button>
+                <div v-for="(row, index) in exerciseRows" :key="index" class="exercise-block">
+                  <div class="exercise-row">
+                    <el-input v-model="row.name" maxlength="100" placeholder="动作名（如深蹲）"
+                      aria-label="动作名" style="width: 220px" />
+                    <el-button size="small" @click="row.groups.push({ weight: null, reps: null, sets: null })">
+                      添加组次
+                    </el-button>
+                    <el-button link type="danger" :disabled="exerciseRows.length <= 1" @click="removeExerciseRow(index)">
+                      删除动作
+                    </el-button>
+                  </div>
+                  <div v-for="(group, groupIndex) in row.groups" :key="groupIndex" class="exercise-row set-group">
+                    <el-input-number v-model="group.weight" :min="0" :step="0.5"
+                      placeholder="重量 kg" aria-label="重量 kg" controls-position="right" style="width: 128px" />
+                    <el-input-number v-model="group.reps" :min="1" :step="1" :precision="0"
+                      placeholder="每组次数" aria-label="每组次数" controls-position="right" style="width: 128px" />
+                    <el-input-number v-model="group.sets" :min="1" :step="1" :precision="0"
+                      placeholder="组数" aria-label="组数" controls-position="right" style="width: 108px" />
+                    <el-button link type="danger" @click="row.groups.splice(groupIndex, 1)">删除组次</el-button>
+                  </div>
                 </div>
                 <el-button size="small" @click="addExerciseRow">
                   + 添加动作
                 </el-button>
                 <p class="hint">
-                  快速记录：只填动作名即可提交，重量/组数/次数可留空
+                  只填动作名也可以保存。重量或次数不同时，分别添加组次。
                 </p>
               </div>
             </el-form-item>
@@ -533,11 +509,11 @@ const recentMetrics = computed(() => {
                 <template #default="{ row }">
                   <div class="exercise-detail">
                     <div
-                      v-for="(ex, i) in row.exercises || []"
+                      v-for="(ex, i) in row.exerciseDetails"
                       :key="i"
                       class="exercise-detail-line"
                     >
-                      {{ fmtExercise(ex) }}
+                      {{ ex.name }}<span v-if="ex.groups.length"> · {{ ex.groups.map(fmtSetGroup).join(' / ') }}</span>
                     </div>
                   </div>
                 </template>
@@ -545,12 +521,12 @@ const recentMetrics = computed(() => {
               <el-table-column prop="date" label="日期" width="120" />
               <el-table-column label="训练量" width="130">
                 <template #default="{ row }">
-                  {{ row.volume != null ? row.volume + ' kg' : '—' }}
+                  {{ row.recordedVolume != null ? row.recordedVolume + ' kg' : '—' }}
                 </template>
               </el-table-column>
               <el-table-column label="动作数" width="90">
                 <template #default="{ row }">
-                  {{ row.exercises ? row.exercises.length : 0 }}
+                  {{ row.exerciseDetails.length }}
                 </template>
               </el-table-column>
               <el-table-column prop="note" label="备注" min-width="160" show-overflow-tooltip>
@@ -762,7 +738,7 @@ const recentMetrics = computed(() => {
         </el-tab-pane>
 
         <!-- ============ 偏好 ============ -->
-        <el-tab-pane label="偏好" name="preference">
+        <el-tab-pane label="偏好" name="preference" lazy>
           <div v-loading="preferenceLoading" class="pref-body">
             <el-form label-width="90px" @submit.prevent>
               <el-form-item label="目标">
@@ -779,58 +755,6 @@ const recentMetrics = computed(() => {
                     :value="opt.value"
                   />
                 </el-select>
-              </el-form-item>
-              <el-form-item label="目标体重">
-                <el-input-number
-                  v-model="targetWeight"
-                  :min="0"
-                  :step="0.1"
-                  :precision="1"
-                  placeholder="如 78"
-                  controls-position="right"
-                  style="width: 200px"
-                />
-                <span class="unit">kg</span>
-              </el-form-item>
-              <el-form-item label="力量目标">
-                <div style="width: 100%">
-                  <div
-                    v-for="(g, i) in strengthGoals"
-                    :key="i"
-                    style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px"
-                  >
-                    <el-input
-                      v-model="g.name"
-                      placeholder="动作（如深蹲）"
-                      style="width: 140px"
-                    />
-                    <el-input-number
-                      v-model="g.value"
-                      :min="0"
-                      :step="2.5"
-                      placeholder="目标重量"
-                      controls-position="right"
-                      style="width: 130px"
-                    />
-                    <span class="unit">kg</span>
-                    <el-button
-                      type="danger"
-                      plain
-                      size="small"
-                      :disabled="strengthGoals.length <= 1"
-                      @click="removeStrengthGoal(i)"
-                    >
-                      删除
-                    </el-button>
-                  </div>
-                  <el-button size="small" @click="addStrengthGoal">
-                    + 添加目标
-                  </el-button>
-                  <p class="hint">
-                    可添加多个力量目标（如深蹲 100、卧推 80）；只填一个动作名等于
-                    圈它的记录，没填重量不参与目标对照。提交按整体覆盖。
-                  </p>
-                </div>
               </el-form-item>
               <el-form-item label="长期忌口">
                 <div class="tag-area">
@@ -850,7 +774,6 @@ const recentMetrics = computed(() => {
                     <span class="avoid-tag-close" @click="removeAllergyTag(tag)">×</span>
                   </span>
                 </div>
-                <p class="hint">保存为整体覆盖：清空后保存即清除原有偏好</p>
               </el-form-item>
               <el-form-item>
                 <el-button
@@ -862,6 +785,7 @@ const recentMetrics = computed(() => {
                 </el-button>
               </el-form-item>
             </el-form>
+            <FitnessGoals />
           </div>
         </el-tab-pane>
       </el-tabs>
@@ -893,6 +817,15 @@ h1 {
 
 .exercise-list {
   width: 100%;
+}
+
+.exercise-block {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+
+.set-group {
+  padding-left: 12px;
 }
 
 .exercise-row {

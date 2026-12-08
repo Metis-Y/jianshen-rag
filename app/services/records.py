@@ -8,11 +8,13 @@ from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.db import BodyMetric, DietLog, DietSubmission, WorkoutLog
-from app.schemas import DietIn, MetricIn, WorkoutIn
+from app.db import BodyMetric, DietLog, DietSubmission, FitnessGoal, WorkoutExercise, WorkoutLog, WorkoutSetGroup, WorkoutSubmission
+from app.repositories.records import resolve_exercise
+from app.schemas import DietIn, ExerciseIn, MetricIn, WorkoutIn
 from app.services import nutrition
+from app.storage import insert_for
 
-Record = TypeVar("Record", WorkoutLog, BodyMetric, DietLog)
+Record = TypeVar("Record", WorkoutLog, BodyMetric, DietLog, FitnessGoal)
 
 
 def owned_record(db: Session, model: type[Record], user_id: int, record_id: int) -> Record:
@@ -27,14 +29,73 @@ def owned_record(db: Session, model: type[Record], user_id: int, record_id: int)
 def save_workout(
     db: Session, user_id: int, body: WorkoutIn, *, record_id: int | None = None
 ) -> WorkoutLog:
-    row = WorkoutLog(user_id=user_id) if record_id is None else owned_record(db, WorkoutLog, user_id, record_id)
+    request_id = str(body.request_id) if body.request_id and record_id is None else None
+    if request_id:
+        fingerprint = sha256(body.model_dump_json(exclude={"request_id", "version"}).encode("utf-8")).hexdigest()
+        claimed = db.scalar(insert_for(db, WorkoutSubmission).values(
+            user_id=user_id, request_id=request_id, payload_hash=fingerprint,
+        ).on_conflict_do_nothing().returning(WorkoutSubmission.request_id))
+        submission = db.get(WorkoutSubmission, (user_id, request_id))
+        if claimed is None:
+            if submission.payload_hash != fingerprint:
+                raise HTTPException(409, "这次训练已记录，请在记录中编辑")
+            if submission.workout_id is None:
+                raise HTTPException(409, "这条训练记录已删除")
+            return owned_record(db, WorkoutLog, user_id, submission.workout_id)
+
+    if record_id is None:
+        row = WorkoutLog(user_id=user_id)
+        db.add(row)
+    else:
+        row = _lock_workout_version(db, user_id, record_id, body.version)
     row.date = body.date
-    row.exercises = [exercise.model_dump(exclude_none=True) for exercise in body.exercises]
     row.note = body.note
-    db.add(row)
+    row.details = workout_details(db, user_id, body.exercises)
+    row.exercises = [
+        {"name": exercise.name, **{key: value for key, value in (
+            ("weight", group.weight), ("sets", group.sets), ("reps", group.reps),
+        ) if value is not None}}
+        for exercise in row.details
+        for group in exercise.groups or [WorkoutSetGroup()]
+    ]
+    if request_id:
+        db.flush()
+        submission.workout_id = row.id
     db.commit()
     db.refresh(row)
     return row
+
+
+def workout_details(db: Session, user_id: int, exercises: list[ExerciseIn]) -> list[WorkoutExercise]:
+    return [
+        WorkoutExercise(
+            exercise_id=resolve_exercise(db, user_id, exercise.name).id,
+            name=exercise.name,
+            position=position,
+            groups=[WorkoutSetGroup(position=i, **group.model_dump()) for i, group in enumerate(exercise.set_groups())],
+        )
+        for position, exercise in enumerate(exercises)
+    ]
+
+
+def _lock_workout_version(db: Session, user_id: int, record_id: int, version: int | None) -> WorkoutLog:
+    row = owned_record(db, WorkoutLog, user_id, record_id)
+    expected = version if version is not None else row.version
+    changed = db.scalar(update(WorkoutLog).where(
+        WorkoutLog.id == record_id, WorkoutLog.user_id == user_id, WorkoutLog.version == expected,
+    ).values(version=WorkoutLog.version + 1).returning(WorkoutLog.id))
+    if changed is None:
+        raise HTTPException(409, "训练已在其他页面修改，请重新打开记录")
+    return row
+
+
+def delete_workout(db: Session, user_id: int, record_id: int, version: int | None = None) -> None:
+    row = _lock_workout_version(db, user_id, record_id, version)
+    db.execute(update(WorkoutSubmission).where(
+        WorkoutSubmission.user_id == user_id, WorkoutSubmission.workout_id == record_id,
+    ).values(workout_id=None))
+    db.delete(row)
+    db.commit()
 
 
 def save_metric(

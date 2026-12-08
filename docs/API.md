@@ -65,10 +65,16 @@
 ### PUT /preference
 
 入参：`{ "goal": "增肌", "allergies": ["花生", "牛奶"], "targetWeight": 80, "strengthGoals": [ {"name": "卧推", "value": 120}, {"name": "深蹲", "value": 140} ] }`
-（字段均可选，整体覆盖；targetWeight 目标体重 kg；strengthGoals 力量目标列表：
-动作名自填 + 目标重量 kg，可多条、可增删）
+所有字段均可选，省略字段时保留原值。旧客户端显式传 `targetWeight: null` 或空的 `strengthGoals` 时归档该类目标，非空的 `strengthGoals` 替换未归档力量目标列表。新客户端通过 `/goals` 单条管理目标。
 
 返回：更新后的完整偏好对象。
+
+### /goals —— 独立的体重与力量目标
+
+- `GET /goals` 返回 `data.goals`。加 `?includeArchived=true` 查看归档记录。目标条目含 `id`、`kind`、`target`、`direction`、`exerciseId`、`exerciseName`、`status`、`current`、`remaining` 和 `archivedAt`。
+- `POST /goals` 接受体重目标 `{"kind":"weight","target":75,"direction":"at_most"}` 或力量目标 `{"kind":"strength","target":80,"exerciseName":"卧推"}`。体重方向用 `at_most` 或 `at_least`。同一用户重复创建未归档的同类体重目标或同动作力量目标时返回 409。
+- `PATCH /goals/{id}` 修改指定目标的 `target`、体重 `direction` 或力量 `exerciseName`。 `DELETE /goals/{id}` 归档并返回该目标。
+- `status` 为 `active`、`achieved`、`needs_direction` 或 `archived`。体重按最近一次称重计算，力量按该动作的历史最高负重计算。旧体重目标补选方向后开始判断是否达标。
 
 ## 3. 资料 /documents（训练计划、营养等文档）
 
@@ -124,15 +130,16 @@ Query：`page, size, category?`
 {
   "date": "2026-11-02",
   "exercises": [
-    { "name": "深蹲", "weight": 80, "sets": 5, "reps": 5 },
-    { "name": "硬拉", "weight": 100, "sets": 3, "reps": 5 }
+    { "name": "卧推", "groups": [{ "weight": 60, "sets": 2, "reps": 8 }, { "weight": 65, "sets": 1, "reps": 6 }] },
+    { "name": "引体向上" }
   ],
   "note": "状态不错"
 }
 ```
 
-快速模式：`exercises` 里只填 `name`（weight/sets/reps 缺省，不入训练量统计）。
-返回：`data: { "id": 12, "volume": 3500 }`（volume = Σ weight×sets×reps）。
+简易录入接受动作层的 `weight`、`sets`、`reps`，也可以只填 `name`。分组录入使用 `groups`。可附 UUID `requestId`，同一用户重试相同内容会复用训练，内容不同或原训练已删除时返回 409。
+
+返回训练详情和 `version`。 `exerciseDetails` 按动作分组，`exercises` 展平组次供旧客户端读取。训练量累加每个完整组的重量 × 组数 × 次数。缺少完整组次时 `recordedVolume` 为 `null`，旧字段 `volume` 为 0。
 
 ### GET /workouts?from=&to= —— 区间训练
 
@@ -143,14 +150,18 @@ Query：`page, size, category?`
   "volume": 3500, "exercises": [...], "note": "..." } ] } }
 ```
 
+### GET /workouts/{id} —— 训练详情
+
+返回一条训练的动作、组次和版本。
+
 ### PUT /workouts/{id} —— 编辑一条训练记录
 
-提交与 POST 相同的完整训练内容。返回更新后的 `data: { id, date, volume, exercises, note }`。
+提交与 POST 相同的完整训练内容。分组编辑同时提交详情返回的 `version`，过期时返回 409。
 仅限本人，记录不存在返回 404，他人记录返回 403。
 
 ### DELETE /workouts/{id} —— 删除一条训练记录
 
-仅限本人（他人记录 403）。返回：`{ "code": 1, "data": null }`。
+仅限本人。可传 `?version=` 防止删除已被修改的记录。删除成功的 `data` 为 `null`。
 
 ### POST /metrics —— 记体重/体征
 
@@ -191,7 +202,7 @@ Query：`page, size, category?`
 
 ### GET /diets/foods —— 查询食物库
 
-返回可用于新记录的 `data.foods`，包含 `id`、`name`、`aliases`、`kcalPer100g`、`proteinPer100g`、`source`。应用启动时从 `material/food_catalog.json` 增量导入，以 `id` 更新已有食物。标记为 `raw_ingredient` 的生原料条目仅用于兼容历史数据。历史饮食明细保留保存时的营养值和来源。
+返回当前数据库中启用的 `data.foods`，每项包含 `id`、`name`、`aliases`、`kcalPer100g`、`proteinPer100g` 和 `source`。首次初始化导入 `material/food_catalog.csv`。运行 `python -m scripts.import_food_catalog [CSV路径]` 校验后续版本，附加 `--apply` 时在事务内导入。CSV 中停用或省略的条目退出新记录选择器，历史明细保留保存时的营养值和来源。
 
 ### POST /diets/preview —— 识别并预览饮食
 
@@ -247,7 +258,7 @@ data: {"conversationId":2,"messageId":9}
 | done | 结束 | `{conversationId, messageId}` |
 | error | 上游失败 | `{message}` |
 
-固定管道（`AGENT_MODE=off`）用本轮问题检索 topK 文档块，并聚合 SQLite 真实数据，拼装本轮的【资料】和【我的数据】。
+固定管道（`AGENT_MODE=off`）用本轮问题检索 topK 文档块，并聚合业务库里的个人记录，拼装本轮的【资料】和【我的数据】。
 
 工具调用模式（`AGENT_MODE=on`）由 LangGraph 组织，读取本人当前会话的近期历史，最多 6 轮、合计 6000 字符，
 并注入最新的业务记录。需要知识或引用时，模型可调用 `search_knowledge`，每轮最多执行 2 次检索，范围仍由请求中的 `documentIds` 和账号权限决定。

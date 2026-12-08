@@ -20,22 +20,25 @@
 - **训练记录**：记录动作、重量、组数、次数，自动按「重量 × 组数 × 次数」统计训练量；支持快速
   记录、删除与动作明细展开。
 - **体征与饮食**：记录体重、睡眠时长、酸痛度及早餐、午餐、晚餐或夜宵，均可删除。
-- **饮食营养识别**：在「记录 → 饮食」页面选择餐次，可用一句话识别食物，也可手动填入同一份明细。烹调过的食物按熟重，水果、酸奶等按可食重量。公共库优先查表，库外食物尝试估算热量和蛋白质，缺失值可留空，保存后可以编辑。聊天也能生成确认卡片。条目和来源见 [食物库](material/food_catalog.json)。
+- **饮食营养识别**：在「记录 → 饮食」填写吃下的可食部分重量。表单和聊天预览查询公共食物库，库外食物可尝试估算。食物目录和营养数据来源见 [食物库](material/food_catalog.csv)。
+- **训练与目标**：训练支持同一动作记录多组重量与次数，也可以只记动作名。「记录 → 偏好」可独立新增、编辑和归档体重或力量目标。
+
+批量调整食物库时，从项目根目录运行 `python -m scripts.import_food_catalog` 校验 CSV，附加 `--apply` 才写入当前后端。
 - **个人档案**：训练目标、目标体重、多条力量目标（动作名 + 目标重量）、长期忌口。
 - **问答**：SSE 流式输出，附引用出处卡片；只回答健身相关问题，超出范围直接拒绝；数据类回答
   只引用真实记录、不编造；支持限定文档范围提问、历史会话回看、反馈可修改可取消。
 - **统计**：资料数、训练天数、问答次数、好评率；对比近 7 天和前 7 天的训练次数及负重总量，展示带日期和记录天数的体重、睡眠与酸痛数据。
 - **评估体系**：检索评估（100 题）+ 端到端评估（LLM 判卷要点覆盖率）各一条命令复现、跑分入 MLflow（`mlflow ui` 做历史对比），见
   [docs/评估手册.md](docs/评估手册.md)。
-- **可观测 / 可追踪**：MLflow Tracing 记录检索、聚合和模型调用。在 `fitpal-chat` 实验的 `chat.agent` trace 可查看模型轮数、工具调用、检索和错误，模型服务返回 token 用量时可查看模型 span。运行 `mlflow ui --backend-store-uri sqlite:///mlflow.db` 打开本地 UI。
+- **可观测 / 可追踪**：MLflow Tracing 记录检索、聚合和模型调用。在 `fitpal-chat` 实验中可查看工具调用、错误和模型返回的 token 用量。PostgreSQL 模式默认使用同一实例的 `fitpal_mlflow` 数据库，也可通过 `MLFLOW_TRACKING_URI` 指定追踪库。
 - **演示数据**：`scripts/seed_demo.py` 生成 demo 账号、示例语料与公共知识库。
 
 ## 技术栈
 
 | 层次 | 技术 |
 | --- | --- |
-| 后端 | Python 3.11 · FastAPI · SQLAlchemy 2 · SQLite |
-| 检索 | ChromaDB（本地持久化 + 元数据过滤）· LangChain（解析与切分） |
+| 后端 | Python 3.11 · FastAPI · SQLAlchemy · PostgreSQL |
+| 检索 | ParadeDB BM25（Jieba）与 pgvector → RRF 融合 → 重排。LangChain 用于解析和切分 |
 | 模型 | OpenAI 兼容 API：BAAI/bge-m3 向量化、bge-reranker-v2-m3 重排、对话模型可替换；支持函数式工具调用 |
 | 认证 | PyJWT + bcrypt |
 | 前端 | Vue 3 · Vite · Element Plus · Axios；生产用 nginx 反向代理（含 SSE 缓冲关闭） |
@@ -56,7 +59,9 @@ pip install -r requirements.txt
 uvicorn app.main:app --port 8000
 ```
 
-- 首次启动自动创建数据表（SQLite，`./data/jianshen.db`）。
+- PostgreSQL 模式在 `.env` 设置 `STORAGE_BACKEND=postgresql` 和 `DATABASE_URL`。目标实例需能启用 `pg_search`、`vector`，并提前创建业务库及追踪库。首次启动会创建业务表和检索索引。
+- `STORAGE_BACKEND=sqlite` 切换到 `SQLITE_PATH` 和 `CHROMA_DB_PATH` 对应的旧适配器。两套存储各自写入，切换前如需带走新增数据，先迁移再重启。
+- PostgreSQL 模式的原始上传文件和磁盘切片保存在 `POSTGRES_DOCUMENT_DIR` 下，默认 `./data/postgresql`。从旧后端迁移时同时复制旧 `uploads` 和 `chunks`，使两个后端各自管理文件。
 - 在线接口文档：http://127.0.0.1:8000/docs
 - 接口契约（含 SSE 事件协议与错误码）：[docs/API.md](docs/API.md)
 
@@ -102,7 +107,7 @@ python scripts/seed_demo.py
 | OUTPUT_GUARD_THRESHOLD | 0.5 | 护盾 judge 把握度阈值；safe=false 或 confidence 低于它即 flagged |
 | JWT_SECRET / JWT_TTL_HOURS | dev-secret-change-me / 72 | JWT 密钥与有效期，生产务必更换 |
 | CHUNK_SIZE / CHUNK_OVERLAP | 500 / 80 | 文档切分长度与重叠字符数 |
-| DENSE_RECALL_K / TOPK | 10 / 5 | 向量粗召回候选数与最终返回片段数 |
+| DENSE_RECALL_K / BM25_RECALL_K / TOPK | 10 / 10 / 5 | 向量、BM25 的候选数与最终返回片段数 |
 | RERANK_BASE_URL / RERANK_MODEL | https://api.siliconflow.cn/v1 / BAAI/bge-reranker-v2-m3 | 检索精排模型；key 缺省复用 SILICONFLOW_API_KEY，设为空退回纯向量粗排 |
 | EMBEDDING_TIMEOUT / CHAT_TIMEOUT | 60 | 模型调用超时（秒） |
 | MAX_UPLOAD_MB | 20 | 单文件上传上限 |

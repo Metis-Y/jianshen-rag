@@ -5,15 +5,12 @@ import logging
 import re
 import unicodedata
 from decimal import Decimal, ROUND_HALF_UP
-from functools import lru_cache
-from pathlib import Path
 from uuid import uuid4
 
 from fastapi import HTTPException
 from openai import OpenAI
-from pydantic import BaseModel, Field, HttpUrl, TypeAdapter
+from pydantic import BaseModel, Field
 from sqlalchemy import select
-from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from app import config
@@ -21,26 +18,14 @@ from app.db import DietLog, DietLogItem, FoodCatalog
 from app.schemas import DietItemIn, DietPreviewIn
 
 log = logging.getLogger("app")
-_CATALOG = Path(__file__).resolve().parents[2] / "material" / "food_catalog.json"
 _MASS = re.compile(r"([0-9]+(?:\.[0-9]+)?)(千克|公斤|kg|克|g|斤|两)")
-_MASS_IN_TEXT = re.compile(r"(?<![0-9.])" + _MASS.pattern)
+_MASS_IN_TEXT = re.compile(r"(?<![0-9.])" + _MASS.pattern + r"(?![a-zA-Z])")
 _GRAMS_PER_UNIT = {"千克": 1000, "公斤": 1000, "kg": 1000, "克": 1, "g": 1, "斤": 500, "两": 50}
 _RAW_WEIGHT = re.compile(r"生重|烹调前|下锅前|煮前")
-_RAW_MASS = re.compile(
-    rf"(?:{_RAW_WEIGHT.pattern})[为约:=]?(?P<after_marker>{_MASS.pattern})"
-    rf"|(?<![0-9.])(?P<before_marker>{_MASS.pattern})[(]?(?:{_RAW_WEIGHT.pattern})"
-)
+_PORTION_BRIDGE = re.compile(rf"(?:{_RAW_WEIGHT.pattern}|熟重|重量|重|为|是|约|大概|左右|的|熟|生|[:=()])*")
+_RAW_SUFFIX = re.compile(rf"^\(?(?:{_RAW_WEIGHT.pattern})")
+_RAW_PREFIX = re.compile(rf"(?:{_RAW_WEIGHT.pattern}|生)[:(]?$")
 _ESTIMATE_TIMEOUT = 15.0
-
-
-class CatalogEntry(BaseModel):
-    id: str = Field(min_length=1, max_length=64)
-    name: str = Field(min_length=1, max_length=100)
-    aliases: list[str]
-    kcal_per_100g: float = Field(ge=0, allow_inf_nan=False)
-    protein_per_100g: float = Field(ge=0, le=100)
-    source: HttpUrl
-    raw_ingredient: bool = False
 
 
 class ParsedFood(BaseModel):
@@ -63,28 +48,8 @@ class EstimatedMeal(BaseModel):
     items: list[EstimatedItem] = Field(max_length=20)
 
 
-@lru_cache(maxsize=1)
-def _catalog_seed() -> list[CatalogEntry]:
-    rows = TypeAdapter(list[CatalogEntry]).validate_json(_CATALOG.read_bytes())
-    if len({row.id for row in rows}) != len(rows):
-        raise ValueError("食物库包含重复 ID")
-    return rows
-
-
-def seed_catalog(db: Session) -> None:
-    for row in _catalog_seed():
-        values = row.model_dump(mode="json", exclude={"raw_ingredient"})
-        statement = insert(FoodCatalog).values(**values)
-        db.execute(statement.on_conflict_do_update(
-            index_elements=[FoodCatalog.id],
-            set_={column: statement.excluded[column] for column in values if column != "id"},
-        ))
-    db.commit()
-
-
 def catalog_rows(db: Session) -> list[FoodCatalog]:
-    # 生原料条目保留在库里供历史记录引用，新记录仅能选择入口状态的食物。
-    statement = select(FoodCatalog).where(FoodCatalog.id.not_in(_raw_catalog_keys()[0]))
+    statement = select(FoodCatalog).where(FoodCatalog.active.is_(True))
     return list(db.scalars(statement.order_by(FoodCatalog.name, FoodCatalog.id)))
 
 
@@ -100,16 +65,15 @@ def _normalize(value: str) -> str:
     return "".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
-@lru_cache(maxsize=1)
-def _raw_catalog_keys() -> tuple[set[str], set[str]]:
-    raw_rows = [row for row in _catalog_seed() if row.raw_ingredient]
+def _raw_catalog_names(db: Session) -> set[str]:
+    raw_rows = list(db.scalars(select(FoodCatalog).where(FoodCatalog.raw_ingredient.is_(True))))
     raw_names = {_normalize(row.name) for row in raw_rows}
     raw_names.update(_normalize(alias) for row in raw_rows for alias in row.aliases if alias.startswith(("生", "干")))
-    return {row.id for row in raw_rows}, raw_names
+    return raw_names
 
 
-def _uses_raw_weight(name: str) -> bool:
-    return bool(_RAW_WEIGHT.search(name) or name in _raw_catalog_keys()[1])
+def _uses_raw_weight(name: str, raw_names: set[str]) -> bool:
+    return bool(_RAW_WEIGHT.search(name) or name in raw_names)
 
 
 def _candidates(foods: list[FoodCatalog], name: str) -> tuple[list[FoodCatalog], FoodCatalog | None]:
@@ -127,13 +91,34 @@ def _candidates(foods: list[FoodCatalog], name: str) -> tuple[list[FoodCatalog],
     return similar[:8], None
 
 
-def _portion_grams(portion: str | None, content: str) -> float | None:
-    value = _normalize(portion or "")
-    match = _MASS.fullmatch(value)
-    if not match or value not in {token[0] for token in _MASS_IN_TEXT.finditer(_normalize(content))}:
-        return None
+def _mass_grams(match: re.Match) -> float | None:
     grams = Decimal(match[1]) * _GRAMS_PER_UNIT[match[2]]
     return float(grams) if 0 < grams <= 10000 else None
+
+
+def _portion_evidence(content: str, name: str, masses: list[re.Match]) -> dict[int, bool]:
+    """原文里只有紧邻同一个食物的克数才能自动采用。键为克数在原文中的位置。"""
+    matches = {}
+    if not name:
+        return matches
+    for occurrence in re.finditer(re.escape(name), content):
+        for mass in masses:
+            if occurrence.end() <= mass.start():
+                between = content[occurrence.end():mass.start()]
+            elif mass.end() <= occurrence.start():
+                between = content[mass.end():occurrence.start()]
+            else:
+                continue
+            if not _PORTION_BRIDGE.fullmatch(between):
+                continue
+            raw = bool(
+                _RAW_WEIGHT.search(between)
+                or between in ("生", "生的")
+                or _RAW_SUFFIX.match(content[mass.end():])
+                or _RAW_PREFIX.search(content[:min(occurrence.start(), mass.start())])
+            )
+            matches[mass.start()] = matches.get(mass.start(), False) or raw
+    return matches
 
 
 def _model_json(system: str, content: str, *, timeout: float) -> str:
@@ -177,19 +162,29 @@ def preview_meal(db: Session, body: DietPreviewIn) -> dict:
     items = []
     confirmed = []
     normalized_content = _normalize(body.content)
-    raw_masses = {
-        match["after_marker"] or match["before_marker"] for match in _RAW_MASS.finditer(normalized_content)
-    }
-    for item in parsed.items:
+    masses = {match.start(): match for match in _MASS_IN_TEXT.finditer(normalized_content)}
+    mass_tokens = list(masses.values())
+    evidence = [_portion_evidence(normalized_content, _normalize(item.name), mass_tokens) for item in parsed.items]
+    owners: dict[int, int] = {}
+    for choices in evidence:
+        for position in choices:
+            owners[position] = owners.get(position, 0) + 1
+    raw_names = _raw_catalog_names(db)
+    for item, choices in zip(parsed.items, evidence, strict=True):
         name = _normalize(item.name)
         if not name or name not in normalized_content:
             items.append({"name": "待确认食物", "portion": None, "grams": None, "foodId": None, "candidates": []})
             continue
         candidates, selected = _candidates(foods, item.name)
         portion = _normalize(item.portion or "")
-        # 原文明确标出的生重不能直接乘上熟食的每百克营养值。
-        raw_weight = _uses_raw_weight(name) or bool(_RAW_WEIGHT.search(portion)) or portion in raw_masses
-        grams = None if raw_weight else _portion_grams(item.portion, body.content)
+        stated = _MASS_IN_TEXT.search(portion)
+        raw_weight = _uses_raw_weight(name, raw_names) or bool(_RAW_WEIGHT.search(portion)) or any(choices.values())
+        grams = None
+        if not raw_weight and stated is not None and len(choices) == 1:
+            position = next(iter(choices))
+            mass = masses[position]
+            if owners[position] == 1 and stated[0] == mass[0]:
+                grams = _mass_grams(mass)
         items.append({
             "name": item.name, "portion": item.portion, "grams": grams,
             "rawWeight": raw_weight,
@@ -259,6 +254,7 @@ def resolve_items(
         raise HTTPException(400, "食物明细 ID 无效或不属于本条记录")
 
     catalog = catalog_rows(db) if items else []
+    raw_names = _raw_catalog_names(db) if items else set()
     foods = {row.id: row for row in catalog}
     rows = []
     to_estimate = []
@@ -286,10 +282,10 @@ def resolve_items(
             row = old
             reused.add(old.id)
         else:
-            if food_id in _raw_catalog_keys()[0] or (food_id is None and _uses_raw_weight(_normalize(name))):
-                raise HTTPException(400, "请填写熟食名称及烹调后的可食重量")
+            if item.food_id is None and _uses_raw_weight(_normalize(name), raw_names):
+                raise HTTPException(400, "请填写食用时的可食部分重量")
             if food_id is not None and food is None:
-                raise HTTPException(400, "食物库中找不到选定条目，请重新选择")
+                raise HTTPException(400, "选中的食物已停用或不存在，请重新选择")
             row = _snapshot(food, item.grams) if food is not None else DietLogItem(food_name=name, grams=item.grams)
 
         overrides = {"kcal", "protein_g"} & item.model_fields_set if existing is not None else set()

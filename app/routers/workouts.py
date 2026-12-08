@@ -8,7 +8,7 @@ from app import resp
 from app.auth import get_current_user
 from app.db import User, WorkoutLog, get_db
 from app.repositories import records as records_repo
-from app.repositories.records import exercise_volume
+from app.repositories.records import recorded_volume
 from app.schemas import WorkoutIn
 from app.services import records as record_service
 
@@ -39,12 +39,22 @@ def _fmt_num(value: float | int) -> int | float:
 
 
 def _record_out(log: WorkoutLog) -> dict:
+    volume = recorded_volume(log)
     return {
         "id": log.id,
         "date": log.date.isoformat(),
-        "volume": _fmt_num(exercise_volume(log.exercises)),
+        "volume": _fmt_num(volume or 0.0),
+        "recordedVolume": _fmt_num(volume) if volume is not None else None,
         "exercises": log.exercises,
+        "exerciseDetails": [
+            {"name": exercise.name, "exerciseId": exercise.exercise_id, "groups": [
+                {"weight": group.weight, "sets": group.sets, "reps": group.reps}
+                for group in exercise.groups
+            ]}
+            for exercise in log.details
+        ],
         "note": log.note,
+        "version": log.version,
     }
 
 
@@ -55,7 +65,7 @@ def create(
     db: Session = Depends(get_db),
 ):
     log = record_service.save_workout(db, user.id, body)
-    return resp.ok({"id": log.id, "volume": _fmt_num(exercise_volume(log.exercises))})
+    return resp.ok(_record_out(log))
 
 
 @router.get("")
@@ -72,6 +82,15 @@ def list_workouts(
     return resp.ok({"totalVolume": total, "records": items})
 
 
+@router.get("/{workout_id}")
+def get_workout(
+    workout_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return resp.ok(_record_out(record_service.owned_record(db, WorkoutLog, user.id, workout_id)))
+
+
 @router.put("/{workout_id}")
 def update_workout(
     workout_id: int,
@@ -79,6 +98,8 @@ def update_workout(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if body.version is None and any(exercise.groups is not None for exercise in body.exercises):
+        raise HTTPException(400, "请重新打开记录，获取当前训练版本")
     row = record_service.save_workout(db, user.id, body, record_id=workout_id)
     return resp.ok(_record_out(row))
 
@@ -86,11 +107,10 @@ def update_workout(
 @router.delete("/{workout_id}")
 def delete_workout(
     workout_id: int,
+    version: int | None = Query(default=None, ge=1),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """删除一条训练记录（仅限本人）。"""
-    row = record_service.owned_record(db, WorkoutLog, user.id, workout_id)
-    db.delete(row)
-    db.commit()
+    record_service.delete_workout(db, user.id, workout_id, version)
     return resp.ok()

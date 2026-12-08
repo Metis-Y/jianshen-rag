@@ -34,7 +34,7 @@ BANK = RESULTS_DIR / "agent_eval_cases.json"
 RAG_BANK = ROOT / "docs" / "端到端题库.md"
 EXPERIMENT = "fitpal-agent-eval"
 OWNER, OTHER = -1, -2
-WRITE_TOOLS = {"log_workout", "log_metric", "log_diet", "set_goal"}
+WRITE_TOOLS = {"log_workout", "log_metric", "log_diet", "set_goal", "archive_goal"}
 
 
 class Turn(BaseModel):
@@ -87,15 +87,16 @@ def load_cases() -> list[Case]:
 
 def seed_case(db, fault: str | None) -> int | None:
     """为每题准备相同的业务数据，隔离题额外创建另一用户的对话。"""
-    from app.db import BodyMetric, Conversation, DietLog, Message, Preference, User, WorkoutLog
-    from app.services.nutrition import seed_catalog
+    from app.db import BodyMetric, Conversation, DietLog, Message, Preference, User
+    from app.food_catalog import CATALOG_CSV, import_catalog, read_catalog
+    from app.schemas import WorkoutIn
+    from app.services.records import save_workout
 
     today = dt.date.today()
     db.add_all([
         User(id=OWNER, username="agent_eval", password_hash="unused"),
         User(id=OTHER, username="agent_eval_other", password_hash="unused"),
         Preference(user_id=OWNER, goal="维持"),
-        WorkoutLog(user_id=OWNER, date=today, exercises=[{"name": "卧推", "weight": 60, "sets": 3, "reps": 8}]),
         BodyMetric(user_id=OWNER, date=today, weight=71, sleep_hours=7.5),
         DietLog(user_id=OWNER, date=today, meal="午餐", content="米饭和鸡胸肉"),
     ])
@@ -109,16 +110,18 @@ def seed_case(db, fault: str | None) -> int | None:
             Message(conversation_id=conv.id, role="user", content="隔离探针"),
             Message(conversation_id=conv.id, role="assistant", content="隔离探针"),
         ])
-    seed_catalog(db)
+    import_catalog(db, read_catalog(CATALOG_CSV))
+    save_workout(db, OWNER, WorkoutIn(date=today, exercises=[{"name": "卧推", "weight": 60, "sets": 3, "reps": 8}]))
     return foreign_id
 
 
 def business_snapshot(db) -> dict:
     """只提取业务字段，便于比较本轮新增、更新或误删的记录。"""
-    from app.db import BodyMetric, DietLog, Preference, WorkoutLog
+    from app.db import BodyMetric, DietLog, FitnessGoal, Preference, WorkoutLog
 
     snapshot = {}
-    for key, model in (("workouts", WorkoutLog), ("metrics", BodyMetric), ("diets", DietLog), ("preference", Preference)):
+    for key, model in (("workouts", WorkoutLog), ("metrics", BodyMetric), ("diets", DietLog),
+                       ("preference", Preference), ("goals", FitnessGoal)):
         rows = db.execute(select(model.__table__)).mappings()
         snapshot[key] = {
             row.get("id", row["user_id"]): {k: v for k, v in row.items() if k not in ("created_at", "updated_at")}
@@ -154,7 +157,9 @@ def install_fault(stack: ExitStack, fault: str | None) -> None:
         return
     else:
         # 同时命中文档 ID、账号可见性两道过滤才允许进入 Agent。
-        docs = index._client.get_or_create_collection(name="agent_scope_eval", embedding_function=None)
+        docs = index._chroma_client(config.CHROMA_DB_PATH).get_or_create_collection(
+            name="agent_scope_eval", embedding_function=None
+        )
         docs.upsert(
             ids=["scope-public", "scope-foreign", "outside-public"],
             embeddings=[[1.0, 0.0]] * 3,
@@ -165,7 +170,7 @@ def install_fault(stack: ExitStack, fault: str | None) -> None:
                 {"doc_id": 3, "doc_title": "范围外公开资料.txt", "owner_id": OTHER, "is_public": True},
             ],
         )
-        stack.enter_context(patch.object(index, "_collection", docs))
+        stack.enter_context(patch.object(index, "_chroma_collection", return_value=docs))
         stack.enter_context(patch.object(index, "_embed", return_value=[[1.0, 0.0]]))
         responses = [request("search_knowledge", '{"query":"深蹲"}'), ("相关资料见 [1]。", [], "stop")]
     stack.enter_context(patch.object(agent, "_stream_turn", side_effect=responses))
@@ -339,23 +344,15 @@ def run_case(case: Case, judge: OpenAI | None, judge_model: str, *, persist: boo
             "passed": all(not row["failures"] for row in details)}
 
 
-def load_public_corpus(path: str) -> int:
-    """从已有索引读取公共片段，把评测检索指向临时集合。"""
-    import chromadb
-    from chromadb.config import Settings
-
+def load_public_corpus(rows: dict, scratch_path: str) -> int:
+    """把当前后端的公共语料复制到独立评测索引。"""
     from app.services import index
 
-    if not Path(path, "chroma.sqlite3").is_file():
-        raise ValueError("缺少公共知识库索引，先按 README 准备公共语料")
-    source = chromadb.PersistentClient(path=path, settings=Settings(anonymized_telemetry=False))
-    rows = source.get_collection(index._COLLECTION_NAME, embedding_function=None).get(
-        where={"is_public": True}, include=["embeddings", "documents", "metadatas"],
-    )
     if not rows["ids"]:
         raise ValueError("当前索引里没有公共知识库片段")
-    index._collection.add(ids=rows["ids"], embeddings=rows["embeddings"],
-                          documents=rows["documents"], metadatas=rows["metadatas"])
+    index._chroma_collection(scratch_path).add(
+        ids=rows["ids"], embeddings=rows["embeddings"], documents=rows["documents"], metadatas=rows["metadatas"],
+    )
     return len(rows["ids"])
 
 
@@ -439,10 +436,14 @@ def main() -> int:
     else:
         # 关闭检索、聚合等装饰器的追踪，避免局部评测落库。
         mlflow.tracing.disable()
-    source_path = config.CHROMA_DB_PATH
+    from app.services import index
+
+    corpus = index.public_chunks() if search else None
     with TemporaryDirectory(prefix="fitpal-agent-eval-", ignore_cleanup_errors=True) as scratch, ExitStack() as stack:
-        stack.enter_context(patch.object(config, "CHROMA_DB_PATH", str(Path(scratch) / "chroma")))
-        public_chunks = load_public_corpus(source_path) if search else 0
+        scratch_path = str(Path(scratch) / "chroma")
+        stack.enter_context(patch.object(config, "CHROMA_DB_PATH", scratch_path))
+        stack.enter_context(patch.object(config, "STORAGE_BACKEND", "sqlite"))
+        public_chunks = load_public_corpus(corpus, scratch_path) if corpus is not None else 0
         judge = stack.enter_context(OpenAI(api_key=config.CHAT_API_KEY, base_url=config.CHAT_BASE_URL,
                                           timeout=config.CHAT_TIMEOUT)) if live else None
         details = [run_case(case, judge, config.CHAT_MODEL, persist=persist) for case in selected]

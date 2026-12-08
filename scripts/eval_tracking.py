@@ -1,12 +1,4 @@
-"""评测 run 持久化：MLflow 本地 file backend。
-
-对齐 MLflow 的 run(参数 + 指标 + 产物) 模型：跑完一次评测，把配置(params)、
-分数(metrics)、标签(tags)与逐题产物(artifact)记成一条不可变记录，
-`mlflow ui` 一条命令打开历史对比面板。
-
-说明：MLflow 只"存 + 显示"，不替跑评估、不抓 LLM 调用过程（后者是 Langfuse 的活，
-本阶段不引）。
-"""
+"""把评测配置、指标和逐题产物保存到项目的 MLflow 后端。"""
 import hashlib
 import os
 import subprocess
@@ -18,11 +10,9 @@ EXPERIMENT = "fitpal-eval"
 
 
 def init_tracking(experiment: str = EXPERIMENT) -> None:
-    """本地 SQLite 后端 + 实验名（默认 fitpal-eval，端到端传 fitpal-e2e 等）。
+    from app.storage import tracking_uri
 
-    注：MLflow 3.x 已把文件后端（mlruns/）标为维护模式，默认抛错，故改用 SQLite。
-    """
-    mlflow.set_tracking_uri("sqlite:///mlflow.db")
+    mlflow.set_tracking_uri(tracking_uri())
     mlflow.set_experiment(experiment)
 
 

@@ -1,9 +1,9 @@
 """请求/响应模型（docs/05 契约的载体）。"""
 import datetime
-from typing import Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 
 class RegisterIn(BaseModel):
@@ -35,19 +35,42 @@ class MeOut(BaseModel):
 # ---------- 记录：训练 / 体征 / 饮食 ----------
 
 
-class ExerciseIn(BaseModel):
-    """单个动作：name 必填；weight/sets/reps 可选正整数，三项齐全才计入训练量。"""
+ExerciseName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+GoalDirection = Literal["at_most", "at_least"]
+PositiveWeight = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
-    name: str = Field(min_length=1, max_length=100)
-    weight: float | None = Field(default=None, gt=0)
-    sets: int | None = Field(default=None, ge=1)
-    reps: int | None = Field(default=None, ge=1)
+
+class SetGroupIn(BaseModel):
+    weight: float | None = Field(default=None, ge=0, le=1000000, allow_inf_nan=False)
+    sets: int | None = Field(default=None, ge=1, le=2147483647)
+    reps: int | None = Field(default=None, ge=1, le=2147483647)
+
+
+class ExerciseIn(SetGroupIn):
+    name: ExerciseName
+    groups: list[SetGroupIn] | None = Field(default=None, max_length=50)
+
+    @model_validator(mode="after")
+    def require_one_format(self) -> Self:
+        if self.groups is not None and any(value is not None for value in (self.weight, self.sets, self.reps)):
+            raise ValueError("同一动作请选择分组或简易录入")
+        return self
+
+    def set_groups(self) -> list[SetGroupIn]:
+        if self.groups is not None:
+            return [group for group in self.groups if group.model_dump(exclude_none=True)]
+        if all(value is None for value in (self.weight, self.sets, self.reps)):
+            return []
+        return [SetGroupIn(weight=self.weight, sets=self.sets, reps=self.reps)]
 
 
 class WorkoutIn(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
     date: datetime.date
-    exercises: list[ExerciseIn] = Field(min_length=1)
+    exercises: list[ExerciseIn] = Field(min_length=1, max_length=100)
     note: str | None = Field(default=None, max_length=500)
+    request_id: UUID | None = Field(default=None, alias="requestId")
+    version: int | None = Field(default=None, ge=1)
 
 
 class MetricIn(BaseModel):
@@ -110,19 +133,41 @@ class DietIn(DietPreviewIn):
 class StrengthGoalIn(BaseModel):
     """单条力量目标：动作名（如深蹲、卧推）+ 目标重量 kg。"""
 
-    name: str = Field(min_length=1, max_length=16)
-    value: float = Field(gt=0)
+    name: ExerciseName
+    value: PositiveWeight
+
+
+class GoalIn(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    kind: Literal["weight", "strength"]
+    target: PositiveWeight
+    direction: GoalDirection | None = None
+    exercise_name: ExerciseName | None = Field(default=None, alias="exerciseName")
+
+    @model_validator(mode="after")
+    def require_goal_fields(self) -> Self:
+        if self.kind == "weight" and (self.direction is None or self.exercise_name is not None):
+            raise ValueError("体重目标需要选择达标方向")
+        if self.kind == "strength" and (self.exercise_name is None or self.direction is not None):
+            raise ValueError("力量目标需要填写动作名")
+        return self
+
+
+class GoalUpdate(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    target: PositiveWeight | None = None
+    direction: GoalDirection | None = None
+    exercise_name: ExerciseName | None = Field(default=None, alias="exerciseName")
 
 
 class PreferenceIn(BaseModel):
-    """PUT 整体覆盖：字段均可选，缺省即清空。
-    目标里程碑：targetWeight 目标体重；strengthGoals 力量目标列表（可多条、可增删）。"""
+    """部分更新偏好。旧客户端仍可显式提交目标体重和力量目标列表。"""
 
     model_config = ConfigDict(populate_by_name=True)
 
     goal: str | None = Field(default=None, max_length=32)
     allergies: list[str] | None = None
-    target_weight: float | None = Field(default=None, gt=0, alias="targetWeight")
+    target_weight: PositiveWeight | None = Field(default=None, alias="targetWeight")
     strength_goals: list[StrengthGoalIn] | None = Field(default=None, max_length=10, alias="strengthGoals")
 
 

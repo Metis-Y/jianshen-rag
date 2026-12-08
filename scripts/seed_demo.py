@@ -27,9 +27,13 @@ from app.db import (  # noqa: E402
     SessionLocal,
     User,
     WorkoutLog,
+    engine,
 )
+from app.migrations import initialize_database  # noqa: E402
 from app.routers.auth import _hash  # noqa: E402
-from app.services import document_service, index, pipeline  # noqa: E402
+from app.repositories.records import recorded_volume  # noqa: E402
+from app.schemas import StrengthGoalIn, WorkoutIn  # noqa: E402
+from app.services import document_service, goals, index, pipeline, records  # noqa: E402
 from scripts.corpus_manifest import PUBLIC_CORPUS  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -72,15 +76,6 @@ def d(offset: int) -> date:
     return date.today() + timedelta(days=offset)
 
 
-def volume(exercises: list) -> float:
-    """容量 = Σ weight×sets×reps，与后端 exercise_volume 同口径。"""
-    total = 0.0
-    for item in exercises:
-        if all(k in item for k in ("weight", "sets", "reps")):
-            total += item["weight"] * item["sets"] * item["reps"]
-    return total
-
-
 def _upload_to(db, user, folder: str, samples: list, is_public: bool) -> None:
     for name, category in samples:
         path = os.path.join(ROOT, "material", folder, name)
@@ -94,6 +89,7 @@ def _upload_to(db, user, folder: str, samples: list, is_public: bool) -> None:
 
 
 def main() -> None:
+    initialize_database(engine, backup=True)
     db = SessionLocal()
     try:
         # ---- 1. demo 账号与记录 ----
@@ -112,13 +108,20 @@ def main() -> None:
             db.add(pref)
         pref.goal = "减脂"
         pref.allergies = ["牛奶"]
-        pref.targets = {"weight": 78.0, "strength": [{"name": "深蹲", "value": 90.0}]}
+        goals.sync_goals(
+            db, user.id, weight_provided=True, target_weight=78, direction="at_most",
+            strength_goals=[StrengthGoalIn(name="深蹲", value=90)], replace_strength=True,
+        )
+        db.commit()
 
-        db.execute(delete(WorkoutLog).where(WorkoutLog.user_id == user.id))
+        for workout_id in list(db.scalars(select(WorkoutLog.id).where(WorkoutLog.user_id == user.id))):
+            records.delete_workout(db, user.id, workout_id)
+        week_volume = 0.0
+        for offset, exercises in WORKOUTS:
+            workout = records.save_workout(db, user.id, WorkoutIn(date=d(offset), exercises=exercises))
+            week_volume += recorded_volume(workout) or 0.0
         db.execute(delete(BodyMetric).where(BodyMetric.user_id == user.id))
         db.execute(delete(DietLog).where(DietLog.user_id == user.id))
-        for offset, exercises in WORKOUTS:
-            db.add(WorkoutLog(user_id=user.id, date=d(offset), exercises=exercises))
         for offset, weight, body_fat, sleep_hours, soreness in METRICS:
             db.add(BodyMetric(
                 user_id=user.id, date=d(offset), weight=weight,
@@ -132,7 +135,6 @@ def main() -> None:
         ))
         db.commit()
 
-        week_volume = sum(volume(ex) for _, ex in WORKOUTS)
         weight_delta = round(METRICS[-1][1] - METRICS[0][1], 1)
         print(f"已写入：3 天训练（近 7 天总容量 {week_volume:g}kg）、3 条体重"
               f"（{METRICS[0][1]}→{METRICS[-1][1]}kg，变化 {weight_delta}kg）、"

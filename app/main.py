@@ -10,15 +10,16 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import update
 
 from app import resp
-from app.db import Base, Document, SessionLocal, engine
-from app.diet_migration import migrate_diet_items
-from app.services import nutrition, tracing
+from app.db import Document, SessionLocal, engine
+from app.migrations import initialize_database
+from app.services import tracing
 from app.routers import (
     auth,
     chat,
     conversations,
     diets,
     documents,
+    goals,
     metrics,
     preference,
     stats,
@@ -27,7 +28,7 @@ from app.routers import (
 
 log = logging.getLogger("app")
 
-_HTTP_ERR_CODE = {400: 40010, 401: 40100, 403: 40301, 404: 40401, 413: 41301, 502: 50202}
+_HTTP_ERR_CODE = {400: 40010, 401: 40100, 403: 40301, 404: 40401, 409: 40901, 413: 41301, 502: 50202}
 
 
 def _sweep_deleted_in_background() -> None:
@@ -42,12 +43,7 @@ def _sweep_deleted_in_background() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    # 一期简化：启动时建表。多实例/迁移需求出现后再引入 Alembic
-    Base.metadata.create_all(bind=engine)
-    migrate_diet_items(engine)
-    with SessionLocal() as db:
-        nutrition.seed_catalog(db)
-    # MLflow Tracing：绑定 mlflow.db、开 tracing、autolog 抓 LLM 调用
+    initialize_database(engine, backup=True)
     tracing.setup()
     # 启动恢复：进程中断可能残留 PROCESSING 状态的文档，统一标 FAILED 交由用户重试
     with SessionLocal() as db:
@@ -68,6 +64,7 @@ app.include_router(documents.router)
 app.include_router(workouts.router)
 app.include_router(metrics.router)
 app.include_router(diets.router)
+app.include_router(goals.router)
 app.include_router(preference.router)
 app.include_router(chat.router)
 app.include_router(conversations.router)
